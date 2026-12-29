@@ -12,6 +12,7 @@ interface MobItem {
   type?: 'vanilla' | 'custom';
   enabled: boolean;
   interaction?: 'default' | 'ignore_player' | 'target_baby_villagers' | 'disable_all';
+  textureLocation?: string;
 }
 
 interface ModMetadata {
@@ -34,6 +35,8 @@ interface ModMetadata {
   modpackModCount?: number;
   modpackMods?: string[];
   nestedJarCount?: number;
+  originalIsForge1122?: boolean;
+  originalModId?: string;
 }
 
 interface CompatibilityReport {
@@ -44,10 +47,15 @@ interface CompatibilityReport {
 
 interface ProcessResult {
   compiled?: boolean;
+  actionType?: 'backport' | 'villager_and_baby';
   compilationAvailable?: boolean;
   compilationNote?: string;
   downloadUrl: string | null;
   sourceZipUrl: string;
+  sourceZipSize?: number;
+  splitParts?: Array<{ name: string; size: number; url: string }>;
+  lightAddonZipUrl?: string | null;
+  lightAddonZipSize?: number | null;
   generatedCode?: string;
   githubWorkflowYml?: string;
   mainFileName?: string;
@@ -94,7 +102,8 @@ export default function App() {
   const [selectedMobs, setSelectedMobs] = useState<MobItem[]>([]);
   const [newMobName, setNewMobName] = useState('');
   const [newMobId, setNewMobId] = useState('');
-  const [disablePlayerInteraction, setDisablePlayerInteraction] = useState(false);
+  const [disablePlayerInteraction, setDisablePlayerInteraction] = useState(true);
+  const [disableModMobsPlayerInteraction, setDisableModMobsPlayerInteraction] = useState(true);
   const [transferToBabyVillagers, setTransferToBabyVillagers] = useState(true);
   const [lockBabyStage, setLockBabyStage] = useState(true);
   const [lockWeeks, setLockWeeks] = useState<number>(3); // 2 a 4 semanas
@@ -286,11 +295,17 @@ export default function App() {
         name: cleanName,
         type: 'custom',
         enabled: true,
-        interaction: 'target_baby_villagers',
+        interaction: 'ignore_player',
       }
     ]);
     setNewMobName('');
     setNewMobId('');
+  };
+
+  const applyInteractionToAllCustomMobs = (interaction: MobItem['interaction']) => {
+    setSelectedMobs(prev =>
+      prev.map(m => (m.type === 'custom' ? { ...m, enabled: true, interaction } : m))
+    );
   };
 
   const handleRemoveCustomMob = (id: string) => {
@@ -308,7 +323,7 @@ export default function App() {
       const data = await safeFetchJson('/api/compatibility-report', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...metadata, actionType, customInstructions, selectedMobs, disablePlayerInteraction, transferToBabyVillagers, lockBabyStage, lockWeeks })
+        body: JSON.stringify({ ...metadata, actionType, customInstructions, selectedMobs, disablePlayerInteraction, disableModMobsPlayerInteraction, transferToBabyVillagers, lockBabyStage, lockWeeks })
       });
       setReport(data);
       setStep('compatibility');
@@ -328,7 +343,7 @@ export default function App() {
       const data = await safeFetchJson('/api/process-and-compile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fileId, modName: metadata?.modName, actionType, customInstructions, selectedMobs, disablePlayerInteraction, transferToBabyVillagers, lockBabyStage, lockWeeks })
+        body: JSON.stringify({ fileId, modName: metadata?.modName, originalModId: metadata?.originalModId, actionType, customInstructions, selectedMobs, disablePlayerInteraction, disableModMobsPlayerInteraction, transferToBabyVillagers, lockBabyStage, lockWeeks })
       });
 
       setLogs(data.logs || []);
@@ -543,6 +558,24 @@ export default function App() {
                 </span>
               </div>
 
+              {metadata.originalIsForge1122 ? (
+                <div className="p-4 rounded-xl bg-[#283618]/50 border border-[#558237] flex items-start space-x-3">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="text-xs text-[#d8f3dc] leading-relaxed">
+                    <span className="font-bold font-mono text-emerald-400">Mod Forge 1.12.2 detectado:</span>{' '}
+                    o sistema vai preservar o <span className="font-mono">.jar</span> original junto (mantendo todos os mobs, blocos, itens e <strong>ovos de spawn na aba Diversos</strong>) e adicionar as regras de aldeões bebês, interações personalizadas e comando <span className="font-mono font-bold">/baby</span>.
+                  </div>
+                </div>
+              ) : (
+                <div className="p-4 rounded-xl bg-[#151210] border border-[#558237]/60 flex items-start space-x-3">
+                  <Sparkles className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="text-xs text-[#d8f3dc] leading-relaxed">
+                    <span className="font-bold font-mono text-emerald-400">Mobs e Ovos de Spawn na aba Diversos:</span>{' '}
+                    todos os mobs personalizados ativos na lista abaixo serão registrados no Forge 1.12.2 com <span className="font-mono">EntityRegistry.registerModEntity</span> para que apareçam com seus <strong>ovos de invocação na aba Diversos (Criativo)</strong>.
+                  </div>
+                </div>
+              )}
+
               {metadata.isModpack && (
                 <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-600/60 flex items-start space-x-3">
                   <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
@@ -557,19 +590,24 @@ export default function App() {
                 </div>
               )}
 
-              {/* SELEÇÃO DO OBJETIVO */}
+              {/* SELEÇÃO DO OBJETIVO (UM IGNORA A AÇÃO DO OUTRO) */}
               <div className="bg-[#151210] p-6 rounded-xl border border-[#332a22] space-y-4">
-                <h3 className="text-sm font-bold text-[#e9edc9] font-mono flex items-center space-x-2">
-                  <Sparkles className="w-4 h-4 text-emerald-400" />
-                  <span>O que você deseja fazer com este mod para a 1.12.2 Forge?</span>
-                </h3>
+                <div className="space-y-1">
+                  <h3 className="text-sm font-bold text-[#e9edc9] font-mono flex items-center space-x-2">
+                    <Sparkles className="w-4 h-4 text-emerald-400" />
+                    <span>Você deseja alterar apenas a versão de compatibilidade ou os comportamentos dos mobs?</span>
+                  </h3>
+                  <p className="text-xs text-[#a3b18a]">
+                    Ao escolher uma opção, a outra ação é totalmente ignorada para focar apenas no que você selecionou.
+                  </p>
+                </div>
                 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div 
                     onClick={() => setActionType('backport')}
                     className={`p-4 rounded-xl border cursor-pointer transition-all flex flex-col justify-between ${
                       actionType === 'backport'
-                        ? 'bg-[#3a5a25]/20 border-emerald-500 shadow-md'
+                        ? 'bg-[#3a5a25]/25 border-emerald-500 shadow-md'
                         : 'bg-[#1c1815] border-[#332a22] hover:border-[#558237]'
                     }`}
                   >
@@ -578,8 +616,10 @@ export default function App() {
                         <Wrench className="w-5 h-5 text-emerald-400" />
                         <input type="radio" checked={actionType === 'backport'} onChange={() => setActionType('backport')} className="accent-emerald-600" />
                       </div>
-                      <h4 className="font-bold text-sm text-[#e9edc9]">1. Modificar Versão (Backport)</h4>
-                      <p className="text-xs text-[#a3b18a] mt-1">Adaptar o mod original inteiro para o Minecraft 1.12.2 Forge e Java 8.</p>
+                      <h4 className="font-bold text-sm text-[#e9edc9]">1. Alterar Apenas a Versão de Compatibilidade (1.12.2 Forge)</h4>
+                      <p className="text-xs text-[#a3b18a] mt-1">
+                        Adapta o mod, entidades, ovos de spawn (aba Diversos) e assets para Minecraft 1.12.2 Forge e Java 8. <strong>Ignora</strong> alterações de comportamento dos mobs e aldeões bebês.
+                      </p>
                     </div>
                   </div>
 
@@ -587,7 +627,7 @@ export default function App() {
                     onClick={() => setActionType('villager_and_baby')}
                     className={`p-4 rounded-xl border cursor-pointer transition-all flex flex-col justify-between ${
                       actionType === 'villager_and_baby'
-                        ? 'bg-[#3a5a25]/20 border-emerald-500 shadow-md'
+                        ? 'bg-[#3a5a25]/25 border-emerald-500 shadow-md'
                         : 'bg-[#1c1815] border-[#332a22] hover:border-[#558237]'
                     }`}
                   >
@@ -599,9 +639,56 @@ export default function App() {
                         </div>
                         <input type="radio" checked={actionType === 'villager_and_baby'} onChange={() => setActionType('villager_and_baby')} className="accent-emerald-600" />
                       </div>
-                      <h4 className="font-bold text-sm text-[#e9edc9]">2. Interação com Mobs & Villagers Bebês / Crianças</h4>
-                      <p className="text-xs text-[#a3b18a] mt-1">Escolher quais mobs interagem com aldeões, trocar o jogador por bebês, travar fases (2 a 4 semanas) e adaptar animações e comando /baby.</p>
+                      <h4 className="font-bold text-sm text-[#e9edc9]">2. Alterar Apenas Comportamentos dos Mobs &amp; Aldeões Bebês</h4>
+                      <p className="text-xs text-[#a3b18a] mt-1">
+                        Desativa interação com o jogador, redireciona mobs para aldeões bebês, trava fase bebê (2–4 semanas) e ativa <span className="font-mono">/baby</span>. <strong>Ignora</strong> conversão de versão do mod.
+                      </p>
                     </div>
+                  </div>
+                </div>
+
+                {actionType === 'backport' ? (
+                  <div className="pt-4 border-t border-[#332a22] space-y-4">
+                    <div className="p-4 rounded-xl bg-[#1c1815] border border-emerald-600/50 space-y-2">
+                      <div className="text-xs font-bold font-mono text-emerald-400">
+                        Modo Versão de Compatibilidade (1.12.2 Forge) ativo
+                      </div>
+                      <p className="text-xs text-[#d8f3dc] leading-relaxed">
+                        As opções de comportamento dos mobs, desativação de interação com o jogador, trava de fase bebê e comando <span className="font-mono">/baby</span> serão <strong>ignoradas</strong>. O projeto será gerado focado exclusivamente na compatibilidade com Minecraft 1.12.2 Forge (Java 8), preservando as entidades, ovos de spawn na aba Diversos e assets do mod.
+                      </p>
+                    </div>
+
+                    {!metadata.originalIsForge1122 && selectedMobs.some(m => m.type === 'custom') && (
+                      <div className="bg-[#1c1815] border border-[#332a22] rounded-xl p-4 space-y-2">
+                        <div className="text-xs font-bold font-mono text-[#e9edc9]">
+                          Mobs detectados para portar com Ovos de Spawn na aba Diversos (comportamento original preservado):
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {selectedMobs.filter(m => m.type === 'custom').map((mob) => (
+                            <button
+                              key={mob.id}
+                              type="button"
+                              onClick={() => toggleMobEnabled(mob.id)}
+                              className={`px-3 py-1.5 rounded-lg border text-xs font-mono flex items-center space-x-1.5 ${
+                                mob.enabled
+                                  ? 'bg-[#283618] border-[#558237] text-[#d8f3dc]'
+                                  : 'bg-[#151210] border-[#332a22] text-[#a3b18a] opacity-60'
+                              }`}
+                            >
+                              {mob.enabled ? <CheckSquare className="w-3.5 h-3.5 text-emerald-400" /> : <Square className="w-3.5 h-3.5" />}
+                              <span>{mob.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                <div className="pt-4 border-t border-[#332a22]">
+                  <div className="p-3.5 rounded-xl bg-[#1c1815] border border-emerald-600/50 text-xs text-[#d8f3dc] leading-relaxed">
+                    <span className="font-bold font-mono text-emerald-400">Modo Comportamentos dos Mobs ativo:</span>{' '}
+                    a conversão/reescrita de versão do mod original será <strong>ignorada</strong>. O foco será aplicar apenas as regras de interação abaixo, trava de aldeões bebês e comando <span className="font-mono">/baby</span>.
                   </div>
                 </div>
 
@@ -646,6 +733,21 @@ export default function App() {
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
                     <div 
+                      onClick={() => setDisableModMobsPlayerInteraction(!disableModMobsPlayerInteraction)}
+                      className={`p-3.5 rounded-xl border cursor-pointer flex items-center justify-between transition-all ${
+                        disableModMobsPlayerInteraction 
+                          ? 'bg-[#3a5a25]/30 border-emerald-500 text-white' 
+                          : 'bg-[#1c1815] border-[#332a22] text-[#a3b18a]'
+                      }`}
+                    >
+                      <div className="flex items-center space-x-2">
+                        <UserX className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span className="text-xs font-semibold">Desativar interação do Jogador em TODOS os mobs exclusivos do mod</span>
+                      </div>
+                      {disableModMobsPlayerInteraction ? <CheckSquare className="w-4 h-4 text-emerald-400 shrink-0" /> : <Square className="w-4 h-4 text-slate-500 shrink-0" />}
+                    </div>
+
+                    <div 
                       onClick={() => setDisablePlayerInteraction(!disablePlayerInteraction)}
                       className={`p-3.5 rounded-xl border cursor-pointer flex items-center justify-between transition-all ${
                         disablePlayerInteraction 
@@ -655,14 +757,14 @@ export default function App() {
                     >
                       <div className="flex items-center space-x-2">
                         <UserX className="w-4 h-4 text-emerald-400 shrink-0" />
-                        <span className="text-xs font-semibold">Desativar interação com o Jogador (Player)</span>
+                        <span className="text-xs font-semibold">Desativar interação com o Jogador (Geral)</span>
                       </div>
                       {disablePlayerInteraction ? <CheckSquare className="w-4 h-4 text-emerald-400 shrink-0" /> : <Square className="w-4 h-4 text-slate-500 shrink-0" />}
                     </div>
 
                     <div 
                       onClick={() => setTransferToBabyVillagers(!transferToBabyVillagers)}
-                      className={`p-3.5 rounded-xl border cursor-pointer flex items-center justify-between transition-all ${
+                      className={`sm:col-span-2 p-3.5 rounded-xl border cursor-pointer flex items-center justify-between transition-all ${
                         transferToBabyVillagers 
                           ? 'bg-[#3a5a25]/30 border-emerald-500 text-white' 
                           : 'bg-[#1c1815] border-[#332a22] text-[#a3b18a]'
@@ -688,13 +790,33 @@ export default function App() {
 
                 {/* SELEÇÃO E REGRAS PARA MOBS PADRÃO E PERSONALIZADOS */}
                 <div className="pt-4 border-t border-[#332a22] space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <h4 className="text-xs font-bold text-[#e9edc9] font-mono uppercase">
                       Mobs do Mod e Padrão (Ative, Desative ou Mude a Interação):
                     </h4>
-                    <span className="text-[11px] text-[#a3b18a]">
-                      {selectedMobs.filter(m => m.enabled).length} de {selectedMobs.length} ativos
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedMobs.some(m => m.type === 'custom') && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => applyInteractionToAllCustomMobs('ignore_player')}
+                            className="px-2.5 py-1 bg-[#283618] hover:bg-[#334420] text-[#d8f3dc] text-[11px] font-mono rounded-lg border border-[#558237]"
+                          >
+                            Todos do Mod: Ignorar Jogador
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyInteractionToAllCustomMobs('target_baby_villagers')}
+                            className="px-2.5 py-1 bg-[#283618] hover:bg-[#334420] text-[#d8f3dc] text-[11px] font-mono rounded-lg border border-[#558237]"
+                          >
+                            Todos do Mod: Focar Bebês
+                          </button>
+                        </>
+                      )}
+                      <span className="text-[11px] text-[#a3b18a]">
+                        {selectedMobs.filter(m => m.enabled).length} de {selectedMobs.length} ativos
+                      </span>
+                    </div>
                   </div>
 
                   {/* Adicionar mob personalizado manualmente */}
@@ -790,6 +912,8 @@ export default function App() {
                     ))}
                   </div>
                 </div>
+                  </>
+                )}
 
                 <div className="pt-2">
                   <label className="block text-xs font-semibold text-[#a3b18a] mb-1">Instruções Personalizadas Adicionais (Opcional)</label>
@@ -839,8 +963,8 @@ export default function App() {
               <div className="border-b border-[#332a22] pb-4">
                 <h2 className="text-xl sm:text-2xl font-bold text-[#e9edc9] font-mono">Relatório de Compatibilidade (Minecraft 1.12.2 Forge)</h2>
                 <p className="text-xs text-[#a3b18a]">
-                  Mod: <span className="text-emerald-400 font-bold">{metadata?.modName}</span> • Objetivo: <span className="text-emerald-400 font-bold">{actionType === 'backport' ? 'Modificar Versão (Backport)' : 'Interação com Mobs & Villagers Bebês / Crianças'}</span>
-                  {lockBabyStage && ` • Trava de Bebê por ${lockWeeks} semanas`}
+                  Mod: <span className="text-emerald-400 font-bold">{metadata?.modName}</span> • Foco: <span className="text-emerald-400 font-bold">{actionType === 'backport' ? 'Apenas Versão de Compatibilidade (1.12.2 Forge)' : 'Apenas Comportamentos dos Mobs & Aldeões Bebês'}</span>
+                  {actionType === 'villager_and_baby' && lockBabyStage && ` • Trava de Bebê por ${lockWeeks} semanas`}
                 </p>
               </div>
 
@@ -922,7 +1046,9 @@ export default function App() {
                   <RefreshCw className="w-6 h-6 text-emerald-400 animate-spin shrink-0" />
                   <div>
                     <h2 className="text-lg sm:text-xl font-bold text-[#e9edc9] font-mono">Gerando Projeto Forge 1.12.2</h2>
-                    <p className="text-xs text-[#a3b18a]">Mod: {metadata?.modName} • Aplicando regras, comando /baby e copiando assets...</p>
+                    <p className="text-xs text-[#a3b18a]">
+                      Mod: {metadata?.modName} • {actionType === 'backport' ? 'Aplicando apenas compatibilidade 1.12.2...' : 'Aplicando apenas comportamentos dos mobs e /baby...'}
+                    </p>
                   </div>
                 </div>
               </div>
@@ -983,7 +1109,7 @@ export default function App() {
                         <li>Crie um repositório novo em <span className="font-mono text-emerald-300">github.com/new</span>.</li>
                         <li>Clique em <strong>uploading an existing file</strong> e envie <strong>apenas o arquivo .zip baixado</strong> (não precisa extrair!).</li>
                         <li>Vá na aba <strong>Actions</strong> → <strong>set up a workflow yourself</strong>, cole o código do botão abaixo e clique em <strong>Commit changes</strong>.</li>
-                        <li>O GitHub extrai o <span className="font-mono">.zip</span>, compila e libera o <span className="font-mono">.jar</span> em <strong>Actions → Artifacts</strong>!</li>
+                        <li>Quando terminar, baixe o <span className="font-mono">.jar</span> direto na aba <strong>Releases</strong> do repositório (ou em <strong>Actions → Artifacts</strong>: o GitHub sempre coloca dentro de um <span className="font-mono">...-jar.zip</span>, basta extrair para pegar o <span className="font-mono">.jar</span> de dentro).</li>
                       </ol>
                       {processResult.githubWorkflowYml && (
                         <button
@@ -1014,16 +1140,80 @@ export default function App() {
                 </div>
               )}
 
-              {/* Como usar /baby no chat do jogo */}
-              <div className="p-4 rounded-xl bg-[#151210] border border-[#558237]/60 flex items-start space-x-3">
-                <MessageSquare className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
-                <div className="text-xs sm:text-sm text-[#d8f3dc] space-y-1">
-                  <div className="font-bold font-mono text-emerald-400">Como usar o comando /baby dentro do Minecraft:</div>
-                  <p>
-                    Com o mod compilado e instalado na pasta <span className="font-mono">mods</span> do Minecraft 1.12.2 Forge, entre no mundo, aperte <span className="font-mono font-bold">T</span> para abrir o <strong>chat do jogo</strong> e digite <span className="font-mono font-bold text-emerald-300">/baby</span>. Todos os aldeões adultos carregados viram bebês{lockBabyStage ? ` e ficam travados nessa fase por ${lockWeeks} semanas.` : '.'}
-                  </p>
+              {/* Banner específico do modo escolhido no resultado */}
+              {(processResult.actionType || actionType) === 'backport' ? (
+                <div className="p-4 rounded-xl bg-[#151210] border border-[#558237]/60 flex items-start space-x-3">
+                  <Wrench className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="text-xs sm:text-sm text-[#d8f3dc] space-y-1">
+                    <div className="font-bold font-mono text-emerald-400">Compatibilidade Minecraft 1.12.2 Forge aplicada:</div>
+                    <p>
+                      Apenas a compatibilidade de versão (entidades, ovos de spawn na aba Diversos e assets) foi gerada. As alterações de comportamento dos mobs e aldeões bebês foram ignoradas.
+                    </p>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="p-4 rounded-xl bg-[#151210] border border-[#558237]/60 flex items-start space-x-3">
+                  <MessageSquare className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="text-xs sm:text-sm text-[#d8f3dc] space-y-1">
+                    <div className="font-bold font-mono text-emerald-400">Como usar o comando /baby dentro do Minecraft:</div>
+                    <p>
+                      Com o mod compilado e instalado na pasta <span className="font-mono">mods</span> do Minecraft 1.12.2 Forge, entre no mundo, aperte <span className="font-mono font-bold">T</span> para abrir o <strong>chat do jogo</strong> e digite <span className="font-mono font-bold text-emerald-300">/baby</span>. Todos os aldeões adultos carregados viram bebês{lockBabyStage ? ` e ficam travados nessa fase por ${lockWeeks} semanas.` : '.'}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Aviso e downloads especiais quando o projeto passa de 25 MB (limite web do GitHub) */}
+              {((processResult.splitParts && processResult.splitParts.length > 0) || processResult.lightAddonZipUrl) && (
+                <div className="p-4 sm:p-5 rounded-xl bg-amber-950/30 border border-amber-600/60 text-left space-y-3">
+                  <div className="font-bold font-mono text-amber-300 text-xs sm:text-sm">
+                    Seu mod passou de 25 MB? O site do GitHub bloqueia 1 arquivo acima de 25 MB — use uma destas opções:
+                  </div>
+
+                  {processResult.lightAddonZipUrl && (
+                    <div className="p-3 rounded-lg bg-[#151210] border border-[#558237] space-y-2">
+                      <div className="text-xs font-bold font-mono text-emerald-400">
+                        Opção Mais Rápida (para mods que já são 1.12.2): Addon Leve ({processResult.lightAddonZipSize ? `${Math.max(1, Math.round(processResult.lightAddonZipSize / 1024))} KB` : '< 1 MB'})
+                      </div>
+                      <p className="text-[11px] text-[#d8f3dc] leading-relaxed">
+                        Em vez de subir o mod gigante inteiro no GitHub, baixe este <strong>Addon Leve</strong> (menos de 1 MB), envie para o GitHub Actions gerar o <span className="font-mono">.jar</span> e coloque os <strong>dois arquivos</strong> (o <span className="font-mono">.jar</span> original + o <span className="font-mono">.jar</span> do addon) juntos na pasta <span className="font-mono">mods/</span> do Minecraft!
+                      </p>
+                      <a
+                        href={processResult.lightAddonZipUrl}
+                        className="inline-flex items-center space-x-2 px-4 py-2.5 bg-[#3a5a25] hover:bg-[#4a6b35] text-white font-bold font-mono text-xs rounded-lg border border-[#558237]"
+                      >
+                        <Download className="w-4 h-4 shrink-0" />
+                        <span>BAIXAR ADDON LEVE P/ GITHUB (&lt; 1 MB)</span>
+                      </a>
+                    </div>
+                  )}
+
+                  {processResult.splitParts && processResult.splitParts.length > 0 && (
+                    <div className="p-3 rounded-lg bg-[#151210] border border-amber-700/50 space-y-2">
+                      <div className="text-xs font-bold font-mono text-amber-300">
+                        Ou envie dividido em {processResult.splitParts.length} partes menores (máx. 18 MB cada):
+                      </div>
+                      <p className="text-[11px] text-[#e9edc9] leading-relaxed">
+                        Baixe todas as partes abaixo e selecione todas juntas na tela de upload do GitHub (cada parte tem menos de 25 MB). O <span className="font-mono">build.yml</span> atualizado junta todas automaticamente antes de compilar o <span className="font-mono">.jar</span>. (No PC, usar <span className="font-mono">git push</span> ou <span className="font-mono">COMPILAR_MOD.bat</span> também aceita até 100 MB direto.)
+                      </p>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {processResult.splitParts.map((part, idx) => (
+                          <a
+                            key={part.name}
+                            href={part.url}
+                            className="px-3 py-2 bg-[#283618] hover:bg-[#334420] text-[#d8f3dc] text-xs font-mono font-bold rounded-lg border border-[#558237] inline-flex items-center space-x-1.5"
+                          >
+                            <Download className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              Parte {idx + 1}/{processResult.splitParts!.length} ({(part.size / (1024 * 1024)).toFixed(1)} MB)
+                            </span>
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Botão de Download Principal */}
               <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-4">
@@ -1041,7 +1231,12 @@ export default function App() {
                   className="w-full sm:w-auto px-8 py-4 bg-[#3a5a25] hover:bg-[#4a6b35] text-white font-bold font-mono text-sm sm:text-base rounded-xl shadow-xl border border-[#558237] flex items-center justify-center space-x-3 transition-transform hover:scale-105"
                 >
                   <FolderArchive className="w-6 h-6 shrink-0" />
-                  <span>BAIXAR PROJETO FORGE 1.12.2 (.ZIP)</span>
+                  <span>
+                    BAIXAR PROJETO COMPLETO (.ZIP)
+                    {processResult.sourceZipSize
+                      ? ` (${(processResult.sourceZipSize / (1024 * 1024)).toFixed(1)} MB)`
+                      : ''}
+                  </span>
                 </a>
               </div>
 

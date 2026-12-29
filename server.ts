@@ -108,6 +108,7 @@ interface MobConfig {
   type?: 'vanilla' | 'custom';
   enabled: boolean;
   interaction?: 'default' | 'ignore_player' | 'target_baby_villagers' | 'disable_all';
+  textureLocation?: string;
 }
 
 function buildForgeMainJava(params: {
@@ -115,23 +116,38 @@ function buildForgeMainJava(params: {
   modName: string;
   className: string;
   disablePlayerInteraction: boolean;
+  disableModMobsPlayerInteraction: boolean;
+  originalModId?: string;
   transferToBabyVillagers: boolean;
   lockBabyStage: boolean;
   lockWeeks: number;
   enableBabyCommand: boolean;
   selectedMobs: MobConfig[];
+  preserveOriginal1122Jar?: boolean;
+  actionMode?: 'version_only' | 'mob_behavior';
 }): string {
   const {
     modId,
     modName,
     className,
     disablePlayerInteraction,
+    disableModMobsPlayerInteraction,
+    originalModId = '',
     transferToBabyVillagers,
     lockBabyStage,
     lockWeeks,
     enableBabyCommand,
     selectedMobs,
+    preserveOriginal1122Jar = false,
+    actionMode = 'mob_behavior',
   } = params;
+
+  const isVersionOnly = actionMode === 'version_only';
+  const effectiveDisablePlayer = isVersionOnly ? false : Boolean(disablePlayerInteraction);
+  const effectiveDisableModMobsPlayer = isVersionOnly ? false : Boolean(disableModMobsPlayerInteraction);
+  const effectiveTransferBaby = isVersionOnly ? false : Boolean(transferToBabyVillagers);
+  const effectiveLockBaby = isVersionOnly ? false : Boolean(lockBabyStage);
+  const effectiveBabyCommand = isVersionOnly ? false : Boolean(enableBabyCommand);
 
   const safeModName = escapeJavaString(modName);
   const clampedWeeks = Math.min(4, Math.max(2, Number(lockWeeks) || 3));
@@ -139,9 +155,11 @@ function buildForgeMainJava(params: {
   const lockTicks = -24000 * 7 * clampedWeeks;
 
   const activeMobs = selectedMobs.filter((m) => m.enabled);
-  const customRuleMobs = selectedMobs.filter(
-    (m) => m.type === 'custom' && m.enabled && m.interaction && m.interaction !== 'default'
-  );
+  const customRuleMobs = isVersionOnly
+    ? []
+    : selectedMobs.filter(
+        (m) => m.type === 'custom' && m.enabled && m.interaction && m.interaction !== 'default'
+      );
   const toUniqueJavaList = (items: MobConfig[]) =>
     Array.from(
       new Set(
@@ -158,16 +176,102 @@ function buildForgeMainJava(params: {
   const targetBabyIds = toUniqueJavaList(
     customRuleMobs.filter((m) => m.interaction === 'target_baby_villagers')
   );
-  const disableAllIds = toUniqueJavaList([
-    ...customRuleMobs.filter((m) => m.interaction === 'disable_all'),
-    ...selectedMobs.filter((m) => m.type === 'custom' && !m.enabled),
-  ]);
+  const disableAllIds = isVersionOnly
+    ? ''
+    : toUniqueJavaList([
+        ...customRuleMobs.filter((m) => m.interaction === 'disable_all'),
+        ...selectedMobs.filter((m) => m.type === 'custom' && !m.enabled),
+      ]);
+  const allCustomModIds = toUniqueJavaList(
+    selectedMobs.filter((m) => m.type === 'custom')
+  );
+  const safeOriginalModId = escapeJavaString((originalModId || '').trim().toLowerCase());
+
+  // No modo Versão de Compatibilidade (para mods não-1.12.2), registramos mobs e ovos de spawn na aba Diversos.
+  // No modo Comportamentos dos Mobs, ignoramos conversão/registro de novas entidades e focamos apenas em eventos de IA e /baby.
+  const mobsToRegister =
+    preserveOriginal1122Jar || actionMode === 'mob_behavior'
+      ? []
+      : selectedMobs
+          .filter((m) => m.type === 'custom' && m.enabled)
+          .slice(0, 80);
+
+  const eggPalette: Array<[string, string]> = [
+    ['0x2D6A4F', '0xD8F3DC'],
+    ['0x9B2226', '0xEE9B00'],
+    ['0x3D405B', '0xF2CC8F'],
+    ['0x5A189A', '0xE0AAFF'],
+    ['0x005F73', '0x94D2BD'],
+    ['0x6C584C', '0xDDE5B6'],
+    ['0x1D3557', '0xA8DADC'],
+    ['0x7F4F24', '0xEDE0D4'],
+  ];
+
+  const seenEntityIds = new Set<string>();
+  const uniqueMobsToRegister = mobsToRegister.filter((mob, idx) => {
+    const entityId = sanitizeModId(mob.id) || `mob_${idx + 1}`;
+    if (seenEntityIds.has(entityId)) return false;
+    seenEntityIds.add(entityId);
+    return true;
+  });
+
+  const entityRegistryCalls = uniqueMobsToRegister
+    .map((mob, idx) => {
+      const entityId = sanitizeModId(mob.id) || `mob_${idx + 1}`;
+      const javaMobClass = `CustomMob_${idx + 1}`;
+      const [c1, c2] = eggPalette[idx % eggPalette.length];
+      return `        EntityRegistry.registerModEntity(new ResourceLocation(MODID, "${entityId}"), ${javaMobClass}.class, "${entityId}", ${idx + 1}, this, 64, 3, true, ${c1}, ${c2});`;
+    })
+    .join('\n');
+
+  const clientRendererCalls = uniqueMobsToRegister
+    .map((_mob, idx) => {
+      const javaMobClass = `CustomMob_${idx + 1}`;
+      return `            RenderingRegistry.registerEntityRenderingHandler(${javaMobClass}.class, new IRenderFactory<${javaMobClass}>() {
+                @Override
+                public Render<? super ${javaMobClass}> createRenderFor(RenderManager manager) {
+                    return new CustomMobRenderer(manager);
+                }
+            });`;
+    })
+    .join('\n');
+
+  const customMobClasses = uniqueMobsToRegister
+    .map((mob, idx) => {
+      const javaMobClass = `CustomMob_${idx + 1}`;
+      const tex = escapeJavaString(mob.textureLocation || 'textures/entity/steve.png');
+      const mode = isVersionOnly ? 'default' : (mob.interaction || 'default');
+      return `    public static class ${javaMobClass} extends BaseCustomModEntity {
+        public ${javaMobClass}(World worldIn) {
+            super(worldIn);
+        }
+
+        @Override
+        protected String getRuleMode() {
+            return "${mode}";
+        }
+
+        @Override
+        public ResourceLocation getCustomTexture() {
+            return new ResourceLocation("${tex}");
+        }
+    }`;
+    })
+    .join('\n\n');
+
+  const actualModId = preserveOriginal1122Jar ? `${modId}_adaptado`.slice(0, 64) : modId;
 
   return `package com.portador.${modId};
 
+import com.google.common.base.Predicate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import javax.annotation.Nullable;
+import net.minecraft.client.model.ModelBiped;
+import net.minecraft.client.renderer.entity.Render;
+import net.minecraft.client.renderer.entity.RenderBiped;
+import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.command.CommandBase;
 import net.minecraft.command.CommandException;
 import net.minecraft.command.ICommandSender;
@@ -175,8 +279,15 @@ import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityList;
 import net.minecraft.entity.EntityLiving;
 import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.SharedMonsterAttributes;
+import net.minecraft.entity.ai.EntityAIAttackMelee;
+import net.minecraft.entity.ai.EntityAILookIdle;
 import net.minecraft.entity.ai.EntityAINearestAttackableTarget;
+import net.minecraft.entity.ai.EntityAISwimming;
 import net.minecraft.entity.ai.EntityAITasks;
+import net.minecraft.entity.ai.EntityAIWanderAvoidWater;
+import net.minecraft.entity.ai.EntityAIWatchClosest;
+import net.minecraft.entity.monster.EntityMob;
 import net.minecraft.entity.passive.EntityVillager;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.server.MinecraftServer;
@@ -187,43 +298,133 @@ import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.entity.EntityJoinWorldEvent;
 import net.minecraftforge.event.entity.living.LivingEvent.LivingUpdateEvent;
 import net.minecraftforge.event.entity.living.LivingSetAttackTargetEvent;
+import net.minecraftforge.event.entity.player.PlayerInteractEvent;
+import net.minecraftforge.fml.client.registry.IRenderFactory;
+import net.minecraftforge.fml.client.registry.RenderingRegistry;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.common.Mod.EventHandler;
 import net.minecraftforge.fml.common.event.FMLInitializationEvent;
 import net.minecraftforge.fml.common.event.FMLPreInitializationEvent;
 import net.minecraftforge.fml.common.event.FMLServerStartingEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
+import net.minecraftforge.fml.common.registry.EntityRegistry;
+import net.minecraftforge.fml.relauncher.Side;
+import net.minecraftforge.fml.relauncher.SideOnly;
 
 /**
  * Mod adaptado para Minecraft 1.12.2 Forge (Java 8).
  * Mobs configurados: ${escapeJavaString(activeMobs.map((m) => m.name).join(', ') || 'Nenhum especificado')}
  */
-@Mod(modid = "${modId}", name = "${safeModName}", version = "1.0.0", acceptedMinecraftVersions = "[1.12.2]")
+@Mod(modid = "${actualModId}", name = "${safeModName}", version = "1.0.0", acceptedMinecraftVersions = "[1.12.2]")
 public class ${className} {
-    public static final String MODID = "${modId}";
+    public static final String MODID = "${actualModId}";
+    public static final String ORIGINAL_MODID = "${safeOriginalModId}";
+    public static final boolean DISABLE_MOD_MOBS_PLAYER_INTERACTION = ${effectiveDisableModMobsPlayer ? 'true' : 'false'};
     public static final int LOCK_WEEKS = ${clampedWeeks};
     public static final int BABY_LOCK_AGE_TICKS = ${lockTicks};
 
     // Regras específicas para mobs personalizados do mod (por nome de classe ou ID de registro)
+    public static final List<String> ALL_MOD_MOBS = Arrays.<String>asList(${allCustomModIds});
     public static final List<String> MOBS_IGNORAR_JOGADOR = Arrays.<String>asList(${ignorePlayerIds});
     public static final List<String> MOBS_FOCAR_BEBES = Arrays.<String>asList(${targetBabyIds});
     public static final List<String> MOBS_DESATIVAR_INTERACAO = Arrays.<String>asList(${disableAllIds});
 
     @EventHandler
     public void preInit(FMLPreInitializationEvent event) {
-        MinecraftForge.EVENT_BUS.register(new VillagerModHandler());
+        ${isVersionOnly ? '// Modo Apenas Versao de Compatibilidade: comportamento dos mobs preservado' : 'MinecraftForge.EVENT_BUS.register(new VillagerModHandler());'}
+${entityRegistryCalls ? `${entityRegistryCalls}\n` : '        // Entidades originais do mod 1.12.2 preservadas no pacote\n'}        if (event.getSide().isClient()) {
+            ClientProxyHooks.registerRenderers();
+        }
     }
 
     @EventHandler
     public void init(FMLInitializationEvent event) {
-        // Registros adicionais do mod devem ser conectados aqui (RegistryEvent)
+        // Inicialização concluída
     }
 
     @EventHandler
     public void serverStarting(FMLServerStartingEvent event) {
-        ${enableBabyCommand ? 'event.registerServerCommand(new CommandBaby());' : '// Comando /baby desativado'}
+        ${effectiveBabyCommand ? 'event.registerServerCommand(new CommandBaby());' : '// Modo Apenas Versao de Compatibilidade: comando /baby ignorado'}
     }
 
+    @SideOnly(Side.CLIENT)
+    public static class ClientProxyHooks {
+        public static void registerRenderers() {
+${clientRendererCalls || '            // Renderizadores registrados pelo mod original'}
+        }
+    }
+
+    @SideOnly(Side.CLIENT)
+    public static class CustomMobRenderer extends RenderBiped<BaseCustomModEntity> {
+        private static final ResourceLocation FALLBACK_TEXTURE = new ResourceLocation("textures/entity/steve.png");
+
+        public CustomMobRenderer(RenderManager manager) {
+            super(manager, new ModelBiped(), 0.5F);
+        }
+
+        @Override
+        protected ResourceLocation getEntityTexture(BaseCustomModEntity entity) {
+            ResourceLocation tex = entity.getCustomTexture();
+            return tex != null ? tex : FALLBACK_TEXTURE;
+        }
+    }
+
+    public static abstract class BaseCustomModEntity extends EntityMob {
+        public BaseCustomModEntity(World worldIn) {
+            super(worldIn);
+            this.setSize(0.6F, 1.95F);
+        }
+
+        protected abstract String getRuleMode();
+
+        public abstract ResourceLocation getCustomTexture();
+
+        @Override
+        protected void applyEntityAttributes() {
+            super.applyEntityAttributes();
+            this.getEntityAttribute(SharedMonsterAttributes.MAX_HEALTH).setBaseValue(24.0D);
+            this.getEntityAttribute(SharedMonsterAttributes.MOVEMENT_SPEED).setBaseValue(0.28D);
+            this.getEntityAttribute(SharedMonsterAttributes.ATTACK_DAMAGE).setBaseValue(4.0D);
+            this.getEntityAttribute(SharedMonsterAttributes.FOLLOW_RANGE).setBaseValue(24.0D);
+        }
+
+        @Override
+        protected void initEntityAI() {
+            this.tasks.addTask(0, new EntityAISwimming(this));
+            this.tasks.addTask(2, new EntityAIAttackMelee(this, 1.1D, false));
+            this.tasks.addTask(5, new EntityAIWanderAvoidWater(this, 0.8D));
+            this.tasks.addTask(6, new EntityAIWatchClosest(this, EntityPlayer.class, 8.0F));
+            this.tasks.addTask(6, new EntityAILookIdle(this));
+
+            String mode = getRuleMode();
+            if ("disable_all".equals(mode)) {
+                return;
+            }
+
+            if ("target_baby_villagers".equals(mode) || ${effectiveTransferBaby ? 'true' : 'false'}) {
+                this.targetTasks.addTask(2, new EntityAINearestAttackableTarget<EntityVillager>(
+                    this,
+                    EntityVillager.class,
+                    10,
+                    true,
+                    false,
+                    new Predicate<EntityVillager>() {
+                        @Override
+                        public boolean apply(@Nullable EntityVillager v) {
+                            return v != null && v.isChild();
+                        }
+                    }
+                ));
+            }
+
+            if (!"ignore_player".equals(mode) && !"target_baby_villagers".equals(mode) && !DISABLE_MOD_MOBS_PLAYER_INTERACTION && !${effectiveDisablePlayer ? 'true' : 'false'}) {
+                this.targetTasks.addTask(3, new EntityAINearestAttackableTarget<EntityPlayer>(this, EntityPlayer.class, true));
+            }
+        }
+    }
+
+${customMobClasses}
+${isVersionOnly ? '}' : `
     /**
      * Comando executado no CHAT DO JOGO (tecla T -> /baby).
      * Transforma todos os aldeões adultos carregados no mundo em bebês.
@@ -241,8 +442,6 @@ public class ${className} {
 
         @Override
         public int getRequiredPermissionLevel() {
-            // 0 = qualquer jogador pode digitar /baby no chat do jogo (comandos do servidor/singleplayer)
-            // Altere para 2 se quiser exigir permissão de operador (OP)
             return 0;
         }
 
@@ -260,7 +459,7 @@ public class ${className} {
                     if (!villager.isChild()) {
                         villager.setGrowingAge(BABY_LOCK_AGE_TICKS);
                         count++;
-                    } else if (${lockBabyStage ? 'true' : 'false'}) {
+                    } else if (${effectiveLockBaby ? 'true' : 'false'}) {
                         villager.setGrowingAge(BABY_LOCK_AGE_TICKS);
                     }
                 }
@@ -268,7 +467,7 @@ public class ${className} {
 
             sender.sendMessage(new TextComponentString(
                 "\\u00a7a[${safeModName}] " + count + " aldeao(oes) adulto(s) transformado(s) em bebe(s)"
-                + (${lockBabyStage ? 'true' : 'false'} ? " (fase travada por " + LOCK_WEEKS + " semanas)." : ".")
+                + (${effectiveLockBaby ? 'true' : 'false'} ? " (fase travada por " + LOCK_WEEKS + " semanas)." : ".")
             ));
         }
     }
@@ -282,7 +481,7 @@ public class ${className} {
             if (rules == null || rules.isEmpty()) {
                 return false;
             }
-            String className = living.getClass().getSimpleName().toLowerCase();
+            String simpleName = living.getClass().getSimpleName().toLowerCase();
             ResourceLocation regKey = EntityList.getKey(living);
             String regPath = regKey != null ? regKey.getResourcePath().toLowerCase() : "";
             String regFull = regKey != null ? regKey.toString().toLowerCase() : "";
@@ -292,18 +491,40 @@ public class ${className} {
                     continue;
                 }
                 String r = rule.trim().toLowerCase();
-                if (className.contains(r) || regPath.contains(r) || regFull.contains(r)) {
+                if (simpleName.contains(r) || regPath.contains(r) || regFull.contains(r)) {
                     return true;
                 }
             }
             return false;
         }
 
+        private boolean isModExclusiveMob(EntityLiving living) {
+            if (living instanceof BaseCustomModEntity) {
+                return true;
+            }
+            ResourceLocation regKey = EntityList.getKey(living);
+            if (regKey != null) {
+                String domain = regKey.getResourceDomain().toLowerCase();
+                if (domain.equals(MODID.toLowerCase()) || (!ORIGINAL_MODID.isEmpty() && domain.equals(ORIGINAL_MODID))) {
+                    return true;
+                }
+                if (!"minecraft".equals(domain)) {
+                    return true;
+                }
+            }
+            return matchesList(living, ALL_MOD_MOBS);
+        }
+
         private void redirectToBabyVillager(EntityLiving living) {
             List<EntityVillager> babies = living.world.getEntitiesWithinAABB(
                 EntityVillager.class,
                 living.getEntityBoundingBox().grow(16.0D),
-                v -> v != null && v.isChild()
+                new Predicate<EntityVillager>() {
+                    @Override
+                    public boolean apply(@Nullable EntityVillager v) {
+                        return v != null && v.isChild();
+                    }
+                }
             );
             if (!babies.isEmpty()) {
                 living.setAttackTarget(babies.get(0));
@@ -312,11 +533,23 @@ public class ${className} {
 
         @SubscribeEvent
         public void onEntityUpdate(LivingUpdateEvent event) {
-            if (${lockBabyStage ? 'true' : 'false'} && event.getEntityLiving() instanceof EntityVillager) {
+            if (${effectiveLockBaby ? 'true' : 'false'} && event.getEntityLiving() instanceof EntityVillager) {
                 EntityVillager villager = (EntityVillager) event.getEntityLiving();
                 if (villager.isChild() && villager.getGrowingAge() > BABY_LOCK_AGE_TICKS + 24000) {
                     villager.setGrowingAge(BABY_LOCK_AGE_TICKS);
                 }
+            }
+        }
+
+        @SubscribeEvent
+        public void onPlayerEntityInteract(PlayerInteractEvent.EntityInteract event) {
+            if (!(event.getTarget() instanceof EntityLiving) || event.getTarget() instanceof EntityVillager) {
+                return;
+            }
+            EntityLiving living = (EntityLiving) event.getTarget();
+            boolean modExclusiveDisabled = DISABLE_MOD_MOBS_PLAYER_INTERACTION && isModExclusiveMob(living);
+            if (modExclusiveDisabled || matchesList(living, MOBS_DESATIVAR_INTERACAO) || matchesList(living, MOBS_IGNORAR_JOGADOR)) {
+                event.setCanceled(true);
             }
         }
 
@@ -330,29 +563,29 @@ public class ${className} {
 
             EntityLiving living = (EntityLiving) entity;
 
-            // Regra específica: mob personalizado com interação desativada
             if (matchesList(living, MOBS_DESATIVAR_INTERACAO)) {
                 living.setAttackTarget(null);
                 return;
             }
 
-            // Regra específica: mob personalizado focado em aldeões bebês
             if (matchesList(living, MOBS_FOCAR_BEBES) && target instanceof EntityPlayer) {
                 living.setAttackTarget(null);
                 redirectToBabyVillager(living);
                 return;
             }
 
-            // Regra específica: mob personalizado ignorando jogador
             if (matchesList(living, MOBS_IGNORAR_JOGADOR) && target instanceof EntityPlayer) {
                 living.setAttackTarget(null);
+                if (${effectiveTransferBaby ? 'true' : 'false'}) {
+                    redirectToBabyVillager(living);
+                }
                 return;
             }
 
-            // Regras globais
-            if (${disablePlayerInteraction ? 'true' : 'false'} && target instanceof EntityPlayer) {
+            boolean blockPlayer = ${effectiveDisablePlayer ? 'true' : 'false'} || (DISABLE_MOD_MOBS_PLAYER_INTERACTION && isModExclusiveMob(living));
+            if (blockPlayer && target instanceof EntityPlayer) {
                 living.setAttackTarget(null);
-                if (${transferToBabyVillagers ? 'true' : 'false'}) {
+                if (${effectiveTransferBaby ? 'true' : 'false'}) {
                     redirectToBabyVillager(living);
                 }
             }
@@ -368,8 +601,9 @@ public class ${className} {
             boolean customDisableAll = matchesList(living, MOBS_DESATIVAR_INTERACAO);
             boolean customIgnorePlayer = matchesList(living, MOBS_IGNORAR_JOGADOR);
             boolean customTargetBaby = matchesList(living, MOBS_FOCAR_BEBES);
+            boolean modExclusiveDisabled = DISABLE_MOD_MOBS_PLAYER_INTERACTION && isModExclusiveMob(living);
 
-            if (customDisableAll || customIgnorePlayer || customTargetBaby || ${disablePlayerInteraction ? 'true' : 'false'}) {
+            if (customDisableAll || customIgnorePlayer || customTargetBaby || modExclusiveDisabled || ${effectiveDisablePlayer ? 'true' : 'false'}) {
                 List<EntityAITasks.EntityAITaskEntry> toRemove = new ArrayList<EntityAITasks.EntityAITaskEntry>();
                 for (EntityAITasks.EntityAITaskEntry entry : living.targetTasks.taskEntries) {
                     if (entry.action instanceof EntityAINearestAttackableTarget) {
@@ -385,7 +619,7 @@ public class ${className} {
                 return;
             }
 
-            if ((customTargetBaby || ${transferToBabyVillagers ? 'true' : 'false'}) && living instanceof net.minecraft.entity.EntityCreature) {
+            if ((customTargetBaby || ((customIgnorePlayer || modExclusiveDisabled || ${effectiveDisablePlayer ? 'true' : 'false'}) && ${effectiveTransferBaby ? 'true' : 'false'})) && living instanceof net.minecraft.entity.EntityCreature) {
                 living.targetTasks.addTask(
                     2,
                     new EntityAINearestAttackableTarget<EntityVillager>(
@@ -394,17 +628,36 @@ public class ${className} {
                         10,
                         true,
                         false,
-                        v -> v != null && v.isChild()
+                        new Predicate<EntityVillager>() {
+                            @Override
+                            public boolean apply(@Nullable EntityVillager v) {
+                                return v != null && v.isChild();
+                            }
+                        }
                     )
                 );
             }
         }
     }
-}
+}`}
 `;
 }
 
-function buildGradleScript(modId: string, modName: string): string {
+function buildGradleScript(modId: string, modName: string, preserveOriginal1122Jar = false): string {
+  const originalJarBlock = preserveOriginal1122Jar
+    ? `
+dependencies {
+    compile files('libs/mod-original.jar')
+}
+
+jar {
+    duplicatesStrategy = 'exclude'
+    from(zipTree('libs/mod-original.jar')) {
+        exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'mcmod.info'
+    }
+}
+`
+    : '';
   return `buildscript {
     repositories {
         mavenCentral()
@@ -434,7 +687,7 @@ minecraft {
     mappings = "snapshot_20171003"
     makeObfSourceJar = false
 }
-
+${originalJarBlock}
 processResources {
     inputs.property "version", project.version
     inputs.property "mcversion", project.minecraft.version
@@ -458,6 +711,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -469,10 +725,17 @@ jobs:
       - name: Extrair .zip do projeto se enviado compactado
         run: |
           if [ ! -f "build.gradle" ]; then
-            ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
-            if [ -n "$ZIP_FILE" ]; then
-              echo "Extraindo $ZIP_FILE..."
-              unzip -o "$ZIP_FILE"
+            if ls *.part* >/dev/null 2>&1; then
+              echo "Juntando partes do projeto (.part*)..."
+              cat $(ls *.part* | sort -V) > projeto_completo.zip
+              unzip -o projeto_completo.zip
+              rm -f projeto_completo.zip
+            else
+              ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
+              if [ -n "$ZIP_FILE" ]; then
+                echo "Extraindo $ZIP_FILE..."
+                unzip -o "$ZIP_FILE"
+              fi
             fi
           fi
 
@@ -491,7 +754,17 @@ jobs:
         run: |
           /tmp/gradle-4.10.3/bin/gradle setupCiWorkspace build --no-daemon
 
-      - name: Disponibilizar .jar para download
+      - name: Publicar .jar direto em Releases (sem .zip)
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          JAR_FILE=$(ls build/libs/*.jar | grep -v -- '-sources\\.jar$' | head -n 1)
+          if [ -n "$JAR_FILE" ]; then
+            TAG="build-\${{ github.run_number }}"
+            gh release create "$TAG" "$JAR_FILE" --title "Build #\${{ github.run_number }} (.jar pronto)" --notes "Arquivo .jar compilado automaticamente para Minecraft 1.12.2 Forge." --latest || true
+          fi
+
+      - name: Disponibilizar .jar também em Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${modId}-1.12.2-forge-jar
@@ -590,6 +863,7 @@ async function startServer() {
   // Função reutilizável de leitura/análise segura do arquivo .jar/.zip (sem executá-lo)
   const analyzeModFile = (filePath: string, originalName: string, fileSize: number) => {
     let modName = originalName.replace(/\.(jar|zip)$/i, '').replace(/[-_]/g, ' ');
+    let originalModId = '';
     let modVersion = '1.0.0';
     let modAuthor = 'Não informado';
     let sourceMinecraftVersion = 'Desconhecida';
@@ -616,31 +890,54 @@ async function startServer() {
     let nestedJarCount = 0;
 
     const ignoredClassWords = [
-      'render', 'model', 'client', 'layer', 'factory', 'animation',
-      'sound', 'event', 'registry', 'init', 'spawner', 'goal', 'ai',
+      'render', 'renderer', 'model', 'client', 'layer', 'factory', 'animation',
+      'sound', 'event', 'registry', 'init', 'spawner', 'goal',
       'helper', 'util', 'handler', 'manager', 'config', 'packet', 'network',
-      'screen', 'gui', 'container', 'menu', 'blockentity', 'tileentity'
+      'screen', 'gui', 'container', 'menu', 'blockentity', 'tileentity',
+      'projectile', 'arrow', 'bullet', 'part', 'hitbox'
     ];
 
-    const addCustomMob = (raw: string) => {
-      const cleaned = raw.replace(/\.(class|java|geo\.json|animation\.json|json|png)$/i, '').trim();
+    const addCustomMob = (raw: string, displayNameOverride?: string, textureLocation?: string) => {
+      const cleaned = raw
+        .replace(/\.(class|java|geo\.json|animation\.json|json|png)$/i, '')
+        .replace(/_spawn_egg$/i, '')
+        .trim();
       const lowerClean = cleaned.toLowerCase();
       if (!cleaned || cleaned.length < 3 || cleaned.includes('$')) return;
+      if (/^entityai/i.test(lowerClean) || /_ai$/i.test(lowerClean)) return;
       if (ignoredClassWords.some((w) => lowerClean.endsWith(w) || lowerClean.includes(`_${w}`))) return;
-      const normalizedId = lowerClean.replace(/[^a-z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+      const normalizedId = lowerClean
+        .replace(/^entity(?=[a-z0-9_]{3,})/, '')
+        .replace(/entity$/i, '')
+        .replace(/[^a-z0-9_]/g, '_')
+        .replace(/_+/g, '_')
+        .replace(/^_|_$/g, '');
       if (!normalizedId || normalizedId.length < 3) return;
-      if (detectedMobs.some((m) => m.id === normalizedId)) return;
-      const prettyName = cleaned
-        .replace(/^entity/i, '')
-        .replace(/[_-]+/g, ' ')
-        .replace(/([a-z])([A-Z])/g, '$1 $2')
-        .trim() || cleaned;
+      const existing = detectedMobs.find((m) => m.id === normalizedId);
+      if (existing) {
+        if (textureLocation && !existing.textureLocation) {
+          existing.textureLocation = textureLocation;
+        }
+        if (displayNameOverride && existing.name.toLowerCase() === normalizedId.replace(/_/g, ' ')) {
+          existing.name = displayNameOverride;
+        }
+        return;
+      }
+      const prettyName = displayNameOverride || (
+        cleaned
+          .replace(/^entity/i, '')
+          .replace(/entity$/i, '')
+          .replace(/[_-]+/g, ' ')
+          .replace(/([a-z])([A-Z])/g, '$1 $2')
+          .trim() || cleaned
+      );
       detectedMobs.push({
         id: normalizedId,
         name: prettyName.charAt(0).toUpperCase() + prettyName.slice(1),
         type: 'custom',
         enabled: true,
-        interaction: 'default',
+        interaction: 'ignore_player',
+        ...(textureLocation ? { textureLocation } : {}),
       });
       detectedContents.entities++;
     };
@@ -662,17 +959,50 @@ async function startServer() {
       const parts = entryName.split('/');
       const fileName = parts[parts.length - 1] || '';
 
+      // Extrai caminho de textura ResourceLocation se estiver em assets/<ns>/textures/...
+      const texMatch = entryName.match(/^assets\/([^/]+)\/textures\/(.+\.png)$/i);
+      const texResource = texMatch ? `${texMatch[1]}:textures/${texMatch[2]}` : undefined;
+
       if (
         (lower.includes('/entity/') || lower.includes('/entities/') || lower.includes('/mobs/') || lower.includes('/creatures/')) &&
         (lower.endsWith('.class') || lower.endsWith('.java'))
       ) {
         addCustomMob(fileName);
+      } else if (lower.includes('/models/item/') && lower.endsWith('_spawn_egg.json')) {
+        addCustomMob(fileName);
       } else if (
         (lower.includes('/geo/') && lower.endsWith('.geo.json')) ||
-        (lower.includes('/entity/') && lower.endsWith('.png') && !lower.includes('glow') && !lower.includes('eyes')) ||
+        ((lower.includes('/textures/entity/') || lower.includes('/textures/entities/') || lower.includes('/textures/mob/') || lower.includes('/textures/mobs/')) &&
+          lower.endsWith('.png') && !lower.includes('glow') && !lower.includes('eyes') && !lower.includes('overlay')) ||
         ((lower.includes('/entity_types/') || lower.includes('/entities/')) && lower.endsWith('.json'))
       ) {
-        addCustomMob(fileName);
+        addCustomMob(fileName, undefined, texResource);
+      } else if (lower.includes('/lang/') && (lower.endsWith('.json') || lower.endsWith('.lang'))) {
+        try {
+          const langRaw = entry.getData().toString('utf8');
+          if (lower.endsWith('.json')) {
+            const obj = JSON.parse(langRaw);
+            for (const [k, v] of Object.entries(obj || {})) {
+              if (typeof v !== 'string') continue;
+              const eggMatch = k.match(/^item\.[^.]+\.([a-z0-9_]+)_spawn_egg$/i);
+              const entMatch = k.match(/^entity\.[^.]+\.([a-z0-9_]+)$/i);
+              if (eggMatch) {
+                addCustomMob(eggMatch[1], v.replace(/\s*spawn\s*egg$/i, '').replace(/^invocar\s+/i, '').trim());
+              } else if (entMatch) {
+                addCustomMob(entMatch[1], v.trim());
+              }
+            }
+          } else {
+            for (const line of langRaw.split(/\r?\n/)) {
+              const m = line.match(/^entity\.(?:[^.]+\.)?([a-z0-9_]+)\.name=(.+)$/i);
+              if (m) {
+                addCustomMob(m[1], m[2].trim());
+              }
+            }
+          }
+        } catch {
+          // Ignora arquivo de idioma inválido
+        }
       }
 
       if (lower.endsWith('mcmod.info')) {
@@ -681,6 +1011,7 @@ async function startServer() {
           const info = JSON.parse(content);
           const modData = Array.isArray(info) ? info[0] : (info.modList ? info.modList[0] : info);
           if (modData) {
+            if (modData.modid) originalModId = String(modData.modid).trim().toLowerCase();
             modName = modData.name || modName;
             modVersion = modData.version || modVersion;
             modAuthor = Array.isArray(modData.authorList)
@@ -701,6 +1032,7 @@ async function startServer() {
         try {
           const content = entry.getData().toString('utf8');
           const info = JSON.parse(content);
+          if (info.id) originalModId = String(info.id).trim().toLowerCase();
           modName = info.name || modName;
           modVersion = info.version || modVersion;
           modAuthor = info.authors
@@ -722,9 +1054,11 @@ async function startServer() {
         try {
           const content = entry.getData().toString('utf8');
           loader = lower.includes('neoforge') ? 'NeoForge' : 'Forge (moderno)';
+          const modIdMatch = content.match(/modId\s*=\s*"([^"]+)"/);
           const displayName = content.match(/displayName\s*=\s*"([^"]+)"/);
           const versionMatch = content.match(/version\s*=\s*"([^"]+)"/);
           const authorsMatch = content.match(/authors\s*=\s*"([^"]+)"/);
+          if (modIdMatch) originalModId = modIdMatch[1].trim().toLowerCase();
           if (displayName) modName = displayName[1];
           if (versionMatch && versionMatch[1] !== '${file.jarVersion}') modVersion = versionMatch[1];
           if (authorsMatch) modAuthor = authorsMatch[1];
@@ -799,6 +1133,12 @@ async function startServer() {
       dependencies.push('forge@[14.23.5.2847,)');
     }
 
+    const originalIsForge1122 =
+      !isModpack &&
+      originalName.toLowerCase().endsWith('.jar') &&
+      loader === 'Forge' &&
+      sourceMinecraftVersion.includes('1.12.2');
+
     return {
       success: true,
       fileId: path.basename(filePath),
@@ -818,6 +1158,8 @@ async function startServer() {
         modpackModCount,
         modpackMods,
         nestedJarCount,
+        originalIsForge1122,
+        originalModId,
       },
     };
   };
@@ -973,6 +1315,7 @@ async function startServer() {
     try {
       const {
         modName,
+        actionType,
         sourceMinecraftVersion,
         loader,
         disablePlayerInteraction,
@@ -981,60 +1324,84 @@ async function startServer() {
         lockWeeks,
       } = req.body;
 
-      const report = {
-        green: [
-          {
-            title: 'Texturas, Sons e Recursos Compatíveis',
-            description: 'Assets encontrados no arquivo original serão copiados para o pacote do projeto Forge 1.12.2.'
-          },
-          {
-            title: 'Comando /baby no Chat do Jogo',
-            description: 'Registra CommandBaby (FMLServerStartingEvent) para transformar aldeões adultos carregados em bebês quando você digitar /baby dentro do chat do Minecraft.'
-          },
-          {
-            title: 'Estrutura Forge 1.12.2 (mcmod.info + build.gradle)',
-            description: 'Arquivos de configuração e metadados gerados no padrão correto da 1.12.2 (Java 8).'
+      const isVersionOnly = actionType === 'backport';
+      const report = isVersionOnly
+        ? {
+            green: [
+              {
+                title: 'Texturas, Sons e Assets Compatíveis',
+                description: 'Assets encontrados no arquivo original serão copiados para o projeto Forge 1.12.2.'
+              },
+              {
+                title: 'Estrutura Forge 1.12.2 (mcmod.info + build.gradle)',
+                description: 'Arquivos de configuração e metadados gerados no padrão correto da 1.12.2 (Java 8).'
+              },
+              {
+                title: 'Comportamento dos Mobs Preservado (Ação Ignorada)',
+                description: 'Como você escolheu apenas alterar a versão de compatibilidade, IA dos mobs, jogador e aldeões bebês não serão modificados.'
+              }
+            ],
+            yellow: [
+              {
+                title: 'Adaptação de Versão para Forge 1.12.2',
+                description: `Mod de origem (${loader || 'desconhecido'} / ${sourceMinecraftVersion || 'versão'}) adaptado para Forge 1.12.2 (Java 8), mantendo entidades e ovos de spawn na aba Diversos.`
+              }
+            ],
+            red: [
+              {
+                title: 'Compilação Direta para .jar neste Servidor',
+                description: 'Este servidor web não tem Java 8 instalado, mas o .zip gerado já vem 100% pronto para gerar o .jar (GitHub Actions na nuvem pelo celular/PC + scripts de 1 clique).'
+              },
+              {
+                title: 'Data Components e Renderização Moderna (1.20+)',
+                description: 'Recursos exclusivos de versões recentes (data components, shaders modernos, registries dinâmicos) não existem na 1.12.2.'
+              }
+            ]
           }
-        ],
-        yellow: [
-          {
-            title: 'Reescrita de Registros e Classes Java',
-            description: `Mod de origem (${loader || 'desconhecido'} / ${sourceMinecraftVersion || 'versão nova'}) exige adaptar DeferredRegister, BlockState moderno e mappings para Forge 1.12.2.`
-          },
-          {
-            title: disablePlayerInteraction
-              ? 'Desativar Alvo no Jogador (Player)'
-              : 'IA de Entidades 1.12.2',
-            description: disablePlayerInteraction
-              ? 'Adiciona evento Forge (LivingSetAttackTargetEvent / EntityJoinWorldEvent) para cancelar ataques contra EntityPlayer.'
-              : 'Mantém comportamento padrão com jogadores.'
-          },
-          {
-            title: lockBabyStage
-              ? `Trava de Fase Bebê/Criança (${lockWeeks || 3} semanas)`
-              : 'Crescimento Normal de Aldeões',
-            description: lockBabyStage
-              ? `Usa LivingUpdateEvent para manter setGrowingAge negativo por ${lockWeeks || 3} semanas no tempo do jogo.`
-              : 'Aldeões crescem no tempo padrão do Minecraft.'
-          },
-          ...(transferToBabyVillagers
-            ? [{
-                title: 'Transferir Interação para Aldeões Bebês (isChild)',
-                description: 'Substitui alvo de entidades hostis para EntityVillager com isChild() == true na 1.12.2.'
-              }]
-            : [])
-        ],
-        red: [
-          {
-            title: 'Compilação Direta para .jar neste Servidor',
-            description: 'Este servidor web não tem Java 8 instalado, mas o .zip gerado já vem 100% pronto para gerar o .jar (GitHub Actions na nuvem pelo celular/PC + scripts de 1 clique COMPILAR_MOD.bat e compilar_mod.sh + build.gradle ForgeGradle 2.3 atualizado).'
-          },
-          {
-            title: 'Data Components e Renderização Moderna (1.20+)',
-            description: 'Recursos exclusivos de versões recentes (data components, shaders modernos, registries dinâmicos) não existem na 1.12.2.'
-          }
-        ]
-      };
+        : {
+            green: [
+              {
+                title: 'Regras de Comportamento dos Mobs (VillagerModHandler)',
+                description: 'Eventos Forge 1.12.2 configurados para aplicar as regras escolhidas de interação nos mobs do mod e padrão.'
+              },
+              {
+                title: 'Comando /baby no Chat do Jogo',
+                description: 'Registra CommandBaby (FMLServerStartingEvent) para transformar aldeões adultos carregados em bebês ao digitar /baby no chat.'
+              },
+              {
+                title: 'Conversão de Versão Ignorada',
+                description: 'Como você escolheu apenas comportamentos dos mobs, a estrutura/versão original do mod é ignorada e focamos apenas nas regras de IA e aldeões bebês.'
+              }
+            ],
+            yellow: [
+              {
+                title: disablePlayerInteraction || req.body?.disableModMobsPlayerInteraction
+                  ? 'Interação com o Jogador Desativada'
+                  : 'IA de Entidades 1.12.2',
+                description: 'Cancela ataques e interação contra EntityPlayer conforme configurado para os mobs do mod/padrão.'
+              },
+              {
+                title: lockBabyStage
+                  ? `Trava de Fase Bebê/Criança (${lockWeeks || 3} semanas)`
+                  : 'Crescimento Normal de Aldeões',
+                description: lockBabyStage
+                  ? `Usa LivingUpdateEvent para manter setGrowingAge negativo por ${lockWeeks || 3} semanas no tempo do jogo.`
+                  : 'Aldeões crescem no tempo padrão do Minecraft.'
+              },
+              ...(transferToBabyVillagers
+                ? [{
+                    title: 'Transferir Interação para Aldeões Bebês (isChild)',
+                    description: 'Substitui alvo de entidades hostis para EntityVillager com isChild() == true na 1.12.2.'
+                  }]
+                : [])
+            ],
+            red: [
+              {
+                title: 'Compilação Direta para .jar neste Servidor',
+                description: 'Este servidor web não tem Java 8 instalado, mas o .zip gerado já vem 100% pronto para gerar o .jar (GitHub Actions na nuvem pelo celular/PC + scripts de 1 clique).'
+              }
+            ]
+          };
 
       return res.json(report);
     } catch (error: any) {
@@ -1049,10 +1416,12 @@ async function startServer() {
       const {
         fileId,
         modName,
+        originalModId,
         actionType,
         customInstructions,
         selectedMobs,
         disablePlayerInteraction,
+        disableModMobsPlayerInteraction = true,
         transferToBabyVillagers,
         lockBabyStage,
         lockWeeks,
@@ -1104,22 +1473,32 @@ async function startServer() {
         }
       }
 
-      logs.push(`[2/4] Aplicando regras solicitadas para Minecraft 1.12.2 Forge (Java 8)...`);
-      logs.push(`• Comando /baby no CHAT DO JOGO ativado (digite T -> /baby dentro do Minecraft).`);
-      if (lockBabyStage) {
-        logs.push(`• Trava de fase bebê/criança configurada para ${clampedWeeks} semanas.`);
-      }
-      if (disablePlayerInteraction) {
-        logs.push(`• Desativação de interação/ataque contra o Jogador (EntityPlayer) aplicada.`);
-      }
-      if (transferToBabyVillagers) {
-        logs.push(`• Redirecionamento de alvo para Aldeões Bebês (EntityVillager.isChild()) aplicado.`);
-      }
-      if (activeMobs.length > 0) {
-        logs.push(`• Mobs ativados: ${activeMobs.join(', ')}`);
-      }
-      if (customInstructions) {
-        logs.push(`• Instruções extras: "${String(customInstructions).slice(0, 200)}"`);
+      const isVersionOnly = actionType === 'backport';
+      const actionMode: 'version_only' | 'mob_behavior' = isVersionOnly ? 'version_only' : 'mob_behavior';
+
+      if (isVersionOnly) {
+        logs.push(`[2/4] Modo APENAS VERSÃO DE COMPATIBILIDADE (1.12.2 Forge): comportamento dos mobs e aldeões bebês IGNORADOS.`);
+        if (customInstructions) {
+          logs.push(`• Instruções extras: "${String(customInstructions).slice(0, 200)}"`);
+        }
+      } else {
+        logs.push(`[2/4] Modo APENAS COMPORTAMENTOS DOS MOBS: conversão/portabilidade de versão IGNORADA; focando apenas em IA dos mobs e aldeões bebês.`);
+        logs.push(`• Comando /baby no CHAT DO JOGO ativado (digite T -> /baby dentro do Minecraft).`);
+        if (lockBabyStage) {
+          logs.push(`• Trava de fase bebê/criança configurada para ${clampedWeeks} semanas.`);
+        }
+        if (disablePlayerInteraction) {
+          logs.push(`• Desativação de interação/ataque contra o Jogador (EntityPlayer) aplicada.`);
+        }
+        if (transferToBabyVillagers) {
+          logs.push(`• Redirecionamento de alvo para Aldeões Bebês (EntityVillager.isChild()) aplicado.`);
+        }
+        if (activeMobs.length > 0) {
+          logs.push(`• Mobs ativados: ${activeMobs.join(', ')}`);
+        }
+        if (customInstructions) {
+          logs.push(`• Instruções extras: "${String(customInstructions).slice(0, 200)}"`);
+        }
       }
 
       const normalizedMobs: MobConfig[] = (Array.isArray(selectedMobs) ? selectedMobs : []).map((m: any) => ({
@@ -1130,49 +1509,99 @@ async function startServer() {
         interaction: ['default', 'ignore_player', 'target_baby_villagers', 'disable_all'].includes(m.interaction)
           ? m.interaction
           : 'default',
+        textureLocation: typeof m.textureLocation === 'string' ? m.textureLocation : undefined,
       }));
 
-      const customMobsIgnore = normalizedMobs.filter((m) => m.type === 'custom' && m.enabled && m.interaction === 'ignore_player').map((m) => m.name);
-      const customMobsBaby = normalizedMobs.filter((m) => m.type === 'custom' && m.enabled && m.interaction === 'target_baby_villagers').map((m) => m.name);
-      const customMobsDisabled = normalizedMobs.filter((m) => m.type === 'custom' && (!m.enabled || m.interaction === 'disable_all')).map((m) => m.name);
+      // Verifica se o arquivo enviado já é um .jar Forge 1.12.2 para preservá-lo integralmente (mobs, ovos de spawn, itens e blocos)
+      let preserveOriginal1122Jar = false;
+      if (jarPath && fs.existsSync(jarPath) && safeFileId.toLowerCase().endsWith('.jar')) {
+        try {
+          const checkZip = new AdmZip(jarPath);
+          const mcmodEntry = checkZip.getEntry('mcmod.info');
+          if (mcmodEntry) {
+            const info = JSON.parse(mcmodEntry.getData().toString('utf8'));
+            const modData = Array.isArray(info) ? info[0] : (info.modList ? info.modList[0] : info);
+            const mcVer = String(modData?.mcversion || '1.12.2');
+            if (mcVer.includes('1.12.2')) {
+              preserveOriginal1122Jar = true;
+            }
+          }
+        } catch {
+          // Segue geração padrão caso mcmod.info não exista/seja inválido
+        }
+      }
 
-      if (customMobsIgnore.length > 0) {
-        logs.push(`• Mobs personalizados configurados para ignorar jogador: ${customMobsIgnore.join(', ')}`);
-      }
-      if (customMobsBaby.length > 0) {
-        logs.push(`• Mobs personalizados focados em aldeões bebês: ${customMobsBaby.join(', ')}`);
-      }
-      if (customMobsDisabled.length > 0) {
-        logs.push(`• Mobs personalizados com interação/ataque desativados: ${customMobsDisabled.join(', ')}`);
+      const customMobsIgnore = isVersionOnly
+        ? []
+        : normalizedMobs.filter((m) => m.type === 'custom' && m.enabled && m.interaction === 'ignore_player').map((m) => m.name);
+      const customMobsBaby = isVersionOnly
+        ? []
+        : normalizedMobs.filter((m) => m.type === 'custom' && m.enabled && m.interaction === 'target_baby_villagers').map((m) => m.name);
+      const customMobsDisabled = isVersionOnly
+        ? []
+        : normalizedMobs.filter((m) => m.type === 'custom' && (!m.enabled || m.interaction === 'disable_all')).map((m) => m.name);
+      const registeredSpawnEggMobs =
+        preserveOriginal1122Jar || !isVersionOnly
+          ? []
+          : normalizedMobs.filter((m) => m.type === 'custom' && m.enabled);
+
+      if (isVersionOnly) {
+        if (preserveOriginal1122Jar) {
+          logs.push(`• Mod original já é Forge 1.12.2: preservando todos os mobs, ovos de spawn (aba Diversos), itens e texturas originais sem alterar comportamentos.`);
+        } else if (registeredSpawnEggMobs.length > 0) {
+          logs.push(`• Registrando ${registeredSpawnEggMobs.length} mob(s) para Forge 1.12.2 com Ovo de Spawn automático na aba Diversos (comportamento padrão preservado).`);
+        }
+      } else {
+        if (preserveOriginal1122Jar) {
+          logs.push(`• Mod original 1.12.2 mantido intacto enquanto aplicamos as regras de comportamento escolhidas.`);
+        }
+        if (customMobsIgnore.length > 0) {
+          logs.push(`• Mobs personalizados configurados para ignorar jogador: ${customMobsIgnore.join(', ')}`);
+        }
+        if (customMobsBaby.length > 0) {
+          logs.push(`• Mobs personalizados focados em aldeões bebês: ${customMobsBaby.join(', ')}`);
+        }
+        if (customMobsDisabled.length > 0) {
+          logs.push(`• Mobs personalizados com interação/ataque desativados: ${customMobsDisabled.join(', ')}`);
+        }
+        if (disableModMobsPlayerInteraction) {
+          logs.push(`• Interação com o Jogador desativada para TODOS os mobs exclusivos do mod.`);
+        }
       }
 
       let generatedCode = buildForgeMainJava({
         modId,
         modName: String(modName).trim(),
         className,
-        disablePlayerInteraction: Boolean(disablePlayerInteraction),
-        transferToBabyVillagers: Boolean(transferToBabyVillagers),
-        lockBabyStage: Boolean(lockBabyStage),
+        disablePlayerInteraction: isVersionOnly ? false : Boolean(disablePlayerInteraction),
+        disableModMobsPlayerInteraction: isVersionOnly ? false : Boolean(disableModMobsPlayerInteraction),
+        originalModId: originalModId ? String(originalModId) : '',
+        transferToBabyVillagers: isVersionOnly ? false : Boolean(transferToBabyVillagers),
+        lockBabyStage: isVersionOnly ? false : Boolean(lockBabyStage),
         lockWeeks: clampedWeeks,
-        enableBabyCommand: true,
+        enableBabyCommand: !isVersionOnly,
         selectedMobs: normalizedMobs,
+        preserveOriginal1122Jar,
+        actionMode,
       });
 
       // Tenta complementar com IA usando o modelo rápido gemini-helium com timeout de 10s
       let aiNotes = '';
       if (process.env.GEMINI_API_KEY) {
         try {
-          logs.push(`[3/4] Gerando notas técnicas de adaptação para as classes encontradas...`);
+          logs.push(`[3/4] Gerando notas técnicas para o modo selecionado...`);
           const sampleClasses = foundClasses.slice(0, 25).join('\n');
-          const aiPrompt = `Resuma em português, em até 8 tópicos curtos, o que o usuário precisa revisar ao compilar o mod "${modName}" no Forge 1.12.2 (Java 8).
-Objetivo: ${actionType || 'backport'}.
-Desativar jogador: ${Boolean(disablePlayerInteraction)}.
+          const aiPrompt = isVersionOnly
+            ? `Resuma em português, em até 6 tópicos curtos, o que revisar ao compilar o mod "${modName}" apenas para compatibilidade Forge 1.12.2 (Java 8). Comportamento dos mobs e aldeões bebês foi IGNORADO pelo usuário.
+Instruções extras: ${customInstructions || 'Nenhuma'}.
+Amostra de classes encontradas:\n${sampleClasses || 'Nenhuma listada'}`
+            : `Resuma em português, em até 6 tópicos curtos, como funcionam as regras de comportamento de mobs aplicadas em Forge 1.12.2 (Java 8) para "${modName}" (alteração de versão IGNORADA).
+Desativar jogador (geral): ${Boolean(disablePlayerInteraction)}.
+Desativar jogador (mobs exclusivos do mod): ${Boolean(disableModMobsPlayerInteraction)}.
 Transferir para aldeões bebês: ${Boolean(transferToBabyVillagers)}.
 Travar fase bebê por ${clampedWeeks} semanas: ${Boolean(lockBabyStage)}.
-Comando /baby no chat do jogo: SIM (já incluído em ${className}.java).
-Regras de mobs personalizados: ignorar jogador=[${customMobsIgnore.join(', ') || 'nenhum'}], focar bebês=[${customMobsBaby.join(', ') || 'nenhum'}], desativar=[${customMobsDisabled.join(', ') || 'nenhum'}].
-Instruções extras: ${customInstructions || 'Nenhuma'}.
-Amostra de classes encontradas no arquivo original:\n${sampleClasses || 'Nenhuma listada'}`;
+Comando /baby no chat: SIM.
+Regras de mobs: ignorar jogador=[${customMobsIgnore.join(', ') || 'nenhum'}], focar bebês=[${customMobsBaby.join(', ') || 'nenhum'}], desativar=[${customMobsDisabled.join(', ') || 'nenhum'}].`;
 
           const interaction = await Promise.race([
             ai.interactions.create({
@@ -1188,32 +1617,35 @@ Amostra de classes encontradas no arquivo original:\n${sampleClasses || 'Nenhuma
 
           if (interaction.output_text) {
             aiNotes = interaction.output_text.trim();
-            logs.push(`Notas de migração geradas com sucesso.`);
+            logs.push(`Notas técnicas geradas com sucesso.`);
           }
         } catch (aiErr: any) {
           console.warn('Aviso: IA indisponível para notas extras:', aiErr?.message || aiErr);
           logs.push(`Aviso: não foi possível gerar notas extras da IA; mantendo código Forge 1.12.2 padrão.`);
         }
       } else {
-        logs.push(`[3/4] Código Forge 1.12.2 gerado com o template verificado (comando /baby incluído).`);
+        logs.push(`[3/4] Código Forge 1.12.2 gerado exclusivamente para o modo escolhido.`);
       }
 
       // Etapa 4: Verifica compilação real (sem fingir Gradle se não existir!)
       if (!canCompileLocally) {
         logs.push(`[4/4] Aviso honesto: Java 8, Gradle, CFR e Forge MDK 1.12.2 NÃO estão instalados neste servidor web.`);
         logs.push(`Portanto, não foi possível compilar um .jar executável aqui.`);
-        logs.push(`Empacotando projeto-fonte REAL Forge 1.12.2 (.zip) com build.gradle, mcmod.info, ${className}.java e assets copiados...`);
+        logs.push(`Empacotando projeto-fonte REAL Forge 1.12.2 (.zip) com build.gradle, mcmod.info e ${className}.java...`);
       }
 
       const sourceZipFilename = `${modId}-1.12.2-forge-projeto.zip`;
       const sourceZipPath = path.resolve(outputDir, sourceZipFilename);
       const outputZip = new AdmZip();
 
+      const effectiveModId = preserveOriginal1122Jar ? `${modId}_adaptado`.slice(0, 64) : modId;
       const mcmodInfo = [
         {
-          modid: modId,
+          modid: effectiveModId,
           name: String(modName).trim(),
-          description: 'Projeto adaptado para Minecraft 1.12.2 Forge com comando /baby no chat do jogo.',
+          description: isVersionOnly
+            ? 'Projeto adaptado para compatibilidade com Minecraft 1.12.2 Forge (Java 8), preservando o comportamento original dos mobs.'
+            : 'Módulo Forge 1.12.2 focado em comportamento dos mobs, interação com aldeões bebês e comando /baby no chat.',
           version: '1.0.0',
           mcversion: '1.12.2',
           authorList: ['Portador de Mods Minecraft'],
@@ -1239,9 +1671,34 @@ Amostra de classes encontradas no arquivo original:\n${sampleClasses || 'Nenhuma
           'utf8'
         )
       );
+
+      // Arquivos de tradução (.lang) para os nomes dos mobs e ovos de invocação aparecerem legíveis na aba Diversos
+      if (registeredSpawnEggMobs.length > 0) {
+        const langEnLines = registeredSpawnEggMobs.map((m) => {
+          const eid = sanitizeModId(m.id);
+          return `entity.${effectiveModId}.${eid}.name=${m.name}`;
+        });
+        const langPtLines = registeredSpawnEggMobs.map((m) => {
+          const eid = sanitizeModId(m.id);
+          return `entity.${effectiveModId}.${eid}.name=${m.name}`;
+        });
+        outputZip.addFile(
+          `src/main/resources/assets/${effectiveModId}/lang/en_us.lang`,
+          Buffer.from(langEnLines.join('\n') + '\n', 'utf8')
+        );
+        outputZip.addFile(
+          `src/main/resources/assets/${effectiveModId}/lang/pt_br.lang`,
+          Buffer.from(langPtLines.join('\n') + '\n', 'utf8')
+        );
+      }
+
+      if (preserveOriginal1122Jar && jarPath && fs.existsSync(jarPath)) {
+        outputZip.addFile('libs/mod-original.jar', fs.readFileSync(jarPath));
+      }
+
       outputZip.addFile(
         'build.gradle',
-        Buffer.from(buildGradleScript(modId, String(modName).trim()), 'utf8')
+        Buffer.from(buildGradleScript(modId, String(modName).trim(), preserveOriginal1122Jar), 'utf8')
       );
       outputZip.addFile(
         'settings.gradle',
@@ -1273,6 +1730,15 @@ Amostra de classes encontradas no arquivo original:\n${sampleClasses || 'Nenhuma
         Buffer.from(buildLinuxSh(modId), 'utf8')
       );
 
+      const babySection = isVersionOnly
+        ? `## Modo Selecionado: Apenas Versão de Compatibilidade (1.12.2 Forge)
+- O comportamento original dos mobs, interação com jogador e aldeões bebês foi preservado sem modificações.`
+        : `## Como usar o comando /baby no jogo
+1. Entre no seu mundo do Minecraft 1.12.2 Forge com o \`.jar\` na pasta \`mods\`.
+2. Aperte **T** para abrir o **chat do jogo**.
+3. Digite \`/baby\` e pressione Enter.
+4. Todos os aldeões adultos carregados no mundo serão transformados em bebês${lockBabyStage ? ` e ficarão travados nessa fase por ${clampedWeeks} semanas (no tempo do jogo).` : '.'}`;
+
       const readme = `# ${String(modName).trim()} — Projeto Pronto para Gerar .jar (Forge 1.12.2)
 
 ## Opção 1: Gerar o .jar no GitHub pelo Celular ou PC (SEM pasta oculta!)
@@ -1281,7 +1747,7 @@ Se o GitHub não deixar você enviar pastas ou ocultar a pasta \`.github/\`:
 2. Envie **apenas o arquivo \`.zip\` baixado** direto para o repositório (Add file → Upload files).
 3. No repositório, clique na aba **Actions** → **set up a workflow yourself**.
 4. Cole o conteúdo do arquivo \`COPIAR_PARA_GITHUB_ACTIONS.yml\` (ou copie direto da tela do site) e clique em **Commit changes**.
-5. O GitHub Actions descompacta o \`.zip\` sozinho, compila com **Java 8 + Gradle 4.10.3 + ForgeGradle** e libera o \`.jar\` em **Actions → Artifacts**!
+5. Quando terminar, baixe o \`.jar\` direto na seção **Releases** do repositório (sem \`.zip\`), ou em **Actions → Artifacts** (se vier como \`...-jar.zip\`, basta extrair esse \`.zip\` para pegar o \`.jar\` de dentro).
 
 ## Opção 2: Gerar o .jar com 1 Clique no seu PC
 1. Instale o **Java 8 (JDK 8)** — ex.: [Eclipse Temurin 8](https://adoptium.net).
@@ -1291,24 +1757,25 @@ Se o GitHub não deixar você enviar pastas ou ocultar a pasta \`.github/\`:
    - **Linux / macOS**: rode \`chmod +x compilar_mod.sh && ./compilar_mod.sh\`
 4. O script baixa o Gradle 4.10.3 automaticamente e gera o \`.jar\` em \`build/libs/\`.
 
-## Como usar o comando /baby no jogo
-1. Entre no seu mundo do Minecraft 1.12.2 Forge com o \`.jar\` na pasta \`mods\`.
-2. Aperte **T** para abrir o **chat do jogo**.
-3. Digite \`/baby\` e pressione Enter.
-4. Todos os aldeões adultos carregados no mundo serão transformados em bebês${lockBabyStage ? ` e ficarão travados nessa fase por ${clampedWeeks} semanas (no tempo do jogo).` : '.'}
+${babySection}
 
-## Notas de Migração
-${aiNotes || 'Revise as classes do mod original que exigem descompilação manual (ex.: renderizadores e itens/blocos com BlockState moderno).'}
+## Notas Técnicas
+${aiNotes || 'Projeto configurado exclusivamente para o modo escolhido.'}
 `;
       outputZip.addFile('LEIA-ME.md', Buffer.from(readme, 'utf8'));
       logs.push(`Incluídos no .zip: .github/workflows/build.yml, COPIAR_PARA_GITHUB_ACTIONS.yml, COMPILAR_MOD.bat, compilar_mod.sh, build.gradle (ForgeGradle 2.3 atualizado), settings.gradle e gradle.properties.`);
 
-      // Copia assets aproveitáveis do arquivo original para src/main/resources/
-      if (jarPath && fs.existsSync(jarPath) && copiedAssets.length > 0) {
+      // Copia assets aproveitáveis apenas no modo Versão de Compatibilidade (quando não é 1.12.2 original)
+      if (isVersionOnly && !preserveOriginal1122Jar && jarPath && fs.existsSync(jarPath) && copiedAssets.length > 0) {
         try {
           const inputZip = new AdmZip(jarPath);
+          const sortedAssets = [...copiedAssets].sort((a, b) => {
+            const aEnt = /textures\/(entity|entities|mob|mobs)\//i.test(a) ? 0 : 1;
+            const bEnt = /textures\/(entity|entities|mob|mobs)\//i.test(b) ? 0 : 1;
+            return aEnt - bEnt;
+          });
           let copiedCount = 0;
-          for (const assetPath of copiedAssets.slice(0, 500)) {
+          for (const assetPath of sortedAssets.slice(0, 2000)) {
             const entry = inputZip.getEntry(assetPath);
             if (entry && !entry.isDirectory) {
               outputZip.addFile(`src/main/resources/${assetPath}`, entry.getData());
@@ -1319,28 +1786,105 @@ ${aiNotes || 'Revise as classes do mod original que exigem descompilação manua
         } catch {
           logs.push(`Aviso: não foi possível copiar todos os assets originais.`);
         }
+      } else if (!isVersionOnly && !preserveOriginal1122Jar) {
+        logs.push(`Cópia de assets/portabilidade de versão ignorada (modo focado apenas em comportamentos dos mobs).`);
       }
 
       outputZip.writeZip(sourceZipPath);
-      logs.push(`Pacote-fonte gerado com sucesso: ${sourceZipFilename}`);
+      const sourceZipSize = fs.statSync(sourceZipPath).size;
+      const sourceZipSizeMb = (sourceZipSize / (1024 * 1024)).toFixed(2);
+      logs.push(`Pacote-fonte gerado com sucesso: ${sourceZipFilename} (${sourceZipSizeMb} MB)`);
+
+      // Se o .zip passar de 20 MB, divide automaticamente em partes de 18 MB (abaixo do limite de 25 MB do navegador no GitHub)
+      const splitParts: Array<{ name: string; size: number; url: string }> = [];
+      const SPLIT_THRESHOLD_BYTES = 20 * 1024 * 1024;
+      const PART_SIZE_BYTES = 18 * 1024 * 1024;
+      if (sourceZipSize > SPLIT_THRESHOLD_BYTES) {
+        const fullBuffer = fs.readFileSync(sourceZipPath);
+        const totalParts = Math.ceil(fullBuffer.length / PART_SIZE_BYTES);
+        for (let idx = 0; idx < totalParts; idx++) {
+          const start = idx * PART_SIZE_BYTES;
+          const end = Math.min(start + PART_SIZE_BYTES, fullBuffer.length);
+          const chunk = fullBuffer.subarray(start, end);
+          const partSuffix = String(idx + 1).padStart(2, '0');
+          const partFilename = `${sourceZipFilename}.part${partSuffix}`;
+          const partPath = path.resolve(outputDir, partFilename);
+          fs.writeFileSync(partPath, chunk);
+          splitParts.push({
+            name: partFilename,
+            size: chunk.length,
+            url: `/api/download/${partFilename}`,
+          });
+        }
+        logs.push(
+          `Arquivo acima de 20 MB (${sourceZipSizeMb} MB): dividido automaticamente em ${splitParts.length} partes de até 18 MB (.part01, .part02...) para caber no upload web de 25 MB do GitHub.`
+        );
+      }
+
+      // Para mods que já são Forge 1.12.2, gera também um Addon Leve (< 1 MB) sem embutir o .jar grande dentro
+      let lightAddonZipUrl: string | null = null;
+      let lightAddonZipSize: number | null = null;
+      if (preserveOriginal1122Jar) {
+        const lightAddonFilename = `${modId}-addon-leve-1.12.2.zip`;
+        const lightAddonPath = path.resolve(outputDir, lightAddonFilename);
+        const lightZip = new AdmZip();
+        lightZip.addFile(
+          `src/main/java/com/portador/${modId}/${className}.java`,
+          Buffer.from(generatedCode, 'utf8')
+        );
+        lightZip.addFile('src/main/resources/mcmod.info', Buffer.from(JSON.stringify(mcmodInfo, null, 2), 'utf8'));
+        lightZip.addFile(
+          'src/main/resources/pack.mcmeta',
+          Buffer.from(
+            JSON.stringify({ pack: { description: `${String(modName).trim()} addon`, pack_format: 3 } }, null, 2),
+            'utf8'
+          )
+        );
+        lightZip.addFile(
+          'build.gradle',
+          Buffer.from(buildGradleScript(modId, String(modName).trim(), false), 'utf8')
+        );
+        lightZip.addFile('settings.gradle', Buffer.from(`rootProject.name = '${modId}'\n`, 'utf8'));
+        lightZip.addFile('gradle.properties', Buffer.from('org.gradle.jvmargs=-Xmx3G\norg.gradle.daemon=false\n', 'utf8'));
+        lightZip.addFile('.gitignore', Buffer.from('.gradle/\n.gradle-local/\nbuild/\nrun/\n*.log\n', 'utf8'));
+        lightZip.addFile('.github/workflows/build.yml', Buffer.from(githubWorkflowYml, 'utf8'));
+        lightZip.addFile('COPIAR_PARA_GITHUB_ACTIONS.yml', Buffer.from(githubWorkflowYml, 'utf8'));
+        lightZip.addFile('COMPILAR_MOD.bat', Buffer.from(buildWindowsBat(modId), 'utf8'));
+        lightZip.addFile('compilar_mod.sh', Buffer.from(buildLinuxSh(modId), 'utf8'));
+        lightZip.addFile('LEIA-ME.md', Buffer.from(readme, 'utf8'));
+        lightZip.writeZip(lightAddonPath);
+        lightAddonZipUrl = `/api/download/${lightAddonFilename}`;
+        lightAddonZipSize = fs.statSync(lightAddonPath).size;
+        logs.push(
+          `Gerado também Addon Leve (${(lightAddonZipSize / 1024).toFixed(0)} KB): ${lightAddonFilename} (compile no GitHub e coloque o .jar gerado junto com o .jar original na pasta mods/).`
+        );
+      }
 
       return res.json({
         success: true,
         compiled: false,
+        actionType: isVersionOnly ? 'backport' : 'villager_and_baby',
         compilationAvailable: canCompileLocally,
-        compilationNote:
-          'Este servidor web não tem Java 8 nem Gradle instalados, mas o .zip gerado já vem 100% pronto para gerar o .jar — com GitHub Actions (aceita subir o .zip inteiro), build.gradle atualizado e scripts de 1 clique (COMPILAR_MOD.bat / compilar_mod.sh).',
+        compilationNote: isVersionOnly
+          ? 'Modo Versão de Compatibilidade (1.12.2 Forge): comportamento dos mobs preservado e .zip pronto para gerar o .jar via GitHub Actions ou 1-clique no PC.'
+          : 'Modo Comportamentos dos Mobs: regras de IA, interação e comando /baby aplicados (alteração de versão ignorada) e .zip pronto para gerar o .jar.',
         logs,
         attempts: 0,
         downloadUrl: null,
         sourceZipUrl: `/api/download/${sourceZipFilename}`,
+        sourceZipSize,
+        splitParts,
+        lightAddonZipUrl,
+        lightAddonZipSize,
         generatedCode,
         githubWorkflowYml,
         mainFileName: `src/main/java/com/portador/${modId}/${className}.java`,
         aiNotes,
         summary: {
-          kept: copiedAssets.length,
-          adapted: 1 + (lockBabyStage ? 1 : 0) + (disablePlayerInteraction ? 1 : 0) + (transferToBabyVillagers ? 1 : 0),
+          kept: isVersionOnly ? copiedAssets.length : 0,
+          adapted: isVersionOnly
+            ? Math.max(1, registeredSpawnEggMobs.length)
+            : 1 + (lockBabyStage ? 1 : 0) + (disablePlayerInteraction || disableModMobsPlayerInteraction ? 1 : 0) + (transferToBabyVillagers ? 1 : 0),
           cut: foundClasses.length,
           dependencies: ['Forge 1.12.2 (14.23.5.2847)', 'Java 8 (JDK 8)', 'Forge MDK 1.12.2'],
         },
