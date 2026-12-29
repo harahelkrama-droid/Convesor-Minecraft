@@ -466,6 +466,16 @@ jobs:
       - name: Baixar código do repositório
         uses: actions/checkout@v4
 
+      - name: Extrair .zip do projeto se enviado compactado
+        run: |
+          if [ ! -f "build.gradle" ]; then
+            ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Extraindo $ZIP_FILE..."
+              unzip -o "$ZIP_FILE"
+            fi
+          fi
+
       - name: Instalar Java 8 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -1245,9 +1255,14 @@ Amostra de classes encontradas no arquivo original:\n${sampleClasses || 'Nenhuma
         '.gitignore',
         Buffer.from('.gradle/\n.gradle-local/\nbuild/\nrun/\n*.log\n', 'utf8')
       );
+      const githubWorkflowYml = buildGithubWorkflowYml(modId);
       outputZip.addFile(
         '.github/workflows/build.yml',
-        Buffer.from(buildGithubWorkflowYml(modId), 'utf8')
+        Buffer.from(githubWorkflowYml, 'utf8')
+      );
+      outputZip.addFile(
+        'COPIAR_PARA_GITHUB_ACTIONS.yml',
+        Buffer.from(githubWorkflowYml, 'utf8')
       );
       outputZip.addFile(
         'COMPILAR_MOD.bat',
@@ -1260,14 +1275,13 @@ Amostra de classes encontradas no arquivo original:\n${sampleClasses || 'Nenhuma
 
       const readme = `# ${String(modName).trim()} — Projeto Pronto para Gerar .jar (Forge 1.12.2)
 
-## Opção 1: Gerar o .jar na Nuvem (Celular ou PC — SEM instalar Java!)
-Este projeto já vem com **GitHub Actions** configurado em \`.github/workflows/build.yml\`.
-1. Crie um repositório novo no [GitHub](https://github.com/new) (pode ser público ou privado).
-2. Envie todos os arquivos extraídos deste \`.zip\` (incluindo a pasta oculta \`.github/\`).
-3. Abra a aba **Actions** do seu repositório.
-4. O GitHub vai compilar automaticamente com **Java 8 + Gradle 4.10.3 + ForgeGradle**.
-5. Quando ficar verde, clique na execução e baixe o arquivo \`.jar\` pronto em **Artifacts**!
-6. Coloque o \`.jar\` na pasta \`mods\` do seu Minecraft 1.12.2 Forge.
+## Opção 1: Gerar o .jar no GitHub pelo Celular ou PC (SEM pasta oculta!)
+Se o GitHub não deixar você enviar pastas ou ocultar a pasta \`.github/\`:
+1. Crie um repositório novo no [GitHub](https://github.com/new) (público ou privado).
+2. Envie **apenas o arquivo \`.zip\` baixado** direto para o repositório (Add file → Upload files).
+3. No repositório, clique na aba **Actions** → **set up a workflow yourself**.
+4. Cole o conteúdo do arquivo \`COPIAR_PARA_GITHUB_ACTIONS.yml\` (ou copie direto da tela do site) e clique em **Commit changes**.
+5. O GitHub Actions descompacta o \`.zip\` sozinho, compila com **Java 8 + Gradle 4.10.3 + ForgeGradle** e libera o \`.jar\` em **Actions → Artifacts**!
 
 ## Opção 2: Gerar o .jar com 1 Clique no seu PC
 1. Instale o **Java 8 (JDK 8)** — ex.: [Eclipse Temurin 8](https://adoptium.net).
@@ -1287,7 +1301,7 @@ Este projeto já vem com **GitHub Actions** configurado em \`.github/workflows/b
 ${aiNotes || 'Revise as classes do mod original que exigem descompilação manual (ex.: renderizadores e itens/blocos com BlockState moderno).'}
 `;
       outputZip.addFile('LEIA-ME.md', Buffer.from(readme, 'utf8'));
-      logs.push(`Incluídos no .zip: .github/workflows/build.yml (GitHub Actions), COMPILAR_MOD.bat, compilar_mod.sh, build.gradle (ForgeGradle 2.3 atualizado), settings.gradle e gradle.properties.`);
+      logs.push(`Incluídos no .zip: .github/workflows/build.yml, COPIAR_PARA_GITHUB_ACTIONS.yml, COMPILAR_MOD.bat, compilar_mod.sh, build.gradle (ForgeGradle 2.3 atualizado), settings.gradle e gradle.properties.`);
 
       // Copia assets aproveitáveis do arquivo original para src/main/resources/
       if (jarPath && fs.existsSync(jarPath) && copiedAssets.length > 0) {
@@ -1315,12 +1329,13 @@ ${aiNotes || 'Revise as classes do mod original que exigem descompilação manua
         compiled: false,
         compilationAvailable: canCompileLocally,
         compilationNote:
-          'Este servidor web não tem Java 8 nem Gradle instalados, mas o .zip gerado já vem 100% pronto para gerar o .jar — com GitHub Actions (compila na nuvem até pelo celular), build.gradle atualizado e scripts de 1 clique (COMPILAR_MOD.bat / compilar_mod.sh).',
+          'Este servidor web não tem Java 8 nem Gradle instalados, mas o .zip gerado já vem 100% pronto para gerar o .jar — com GitHub Actions (aceita subir o .zip inteiro), build.gradle atualizado e scripts de 1 clique (COMPILAR_MOD.bat / compilar_mod.sh).',
         logs,
         attempts: 0,
         downloadUrl: null,
         sourceZipUrl: `/api/download/${sourceZipFilename}`,
         generatedCode,
+        githubWorkflowYml,
         mainFileName: `src/main/java/com/portador/${modId}/${className}.java`,
         aiNotes,
         summary: {

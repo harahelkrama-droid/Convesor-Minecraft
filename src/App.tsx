@@ -49,6 +49,7 @@ interface ProcessResult {
   downloadUrl: string | null;
   sourceZipUrl: string;
   generatedCode?: string;
+  githubWorkflowYml?: string;
   mainFileName?: string;
   aiNotes?: string;
   logs: string[];
@@ -111,6 +112,7 @@ export default function App() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedWorkflow, setCopiedWorkflow] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -356,6 +358,13 @@ export default function App() {
     navigator.clipboard.writeText(processResult.generatedCode);
     setCopiedCode(true);
     setTimeout(() => setCopiedCode(false), 2000);
+  };
+
+  const handleCopyWorkflow = () => {
+    if (!processResult?.githubWorkflowYml) return;
+    navigator.clipboard.writeText(processResult.githubWorkflowYml);
+    setCopiedWorkflow(true);
+    setTimeout(() => setCopiedWorkflow(false), 2500);
   };
 
   return (
@@ -963,31 +972,43 @@ export default function App() {
                         Tudo pronto no .zip para gerar o seu .jar (2 jeitos fáceis):
                       </div>
                       <p className="text-[#a3b18a] text-xs">
-                        Como este servidor web não tem Java 8 instalado, o <span className="font-mono">.zip</span> já inclui tudo configurado para compilar o <span className="font-mono">.jar</span> sem precisar baixar o Forge MDK manualmente:
+                        Este aplicativo não envia direto para a sua conta do GitHub sozinho, mas o <span className="font-mono">.zip</span> já vem pronto. Se o GitHub não deixar você enviar a pasta oculta <span className="font-mono">.github/</span>, envie <strong>só o arquivo .zip inteiro</strong> e cole o workflow abaixo:
                       </p>
                     </div>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-                    <div className="p-3 rounded-lg bg-[#1c1815] border border-[#332a22] space-y-1">
-                      <div className="font-bold font-mono text-[#e9edc9] text-xs">1. Pelo Celular ou PC (GitHub Actions)</div>
-                      <p className="text-[11px] text-[#a3b18a] leading-relaxed">
-                        Envie os arquivos extraídos do <span className="font-mono">.zip</span> para um repositório no GitHub. O arquivo <span className="font-mono text-emerald-300">.github/workflows/build.yml</span> compila o <span className="font-mono">.jar</span> na nuvem automaticamente — é só baixar em <strong>Actions → Artifacts</strong>!
-                      </p>
+                    <div className="p-3 rounded-lg bg-[#1c1815] border border-[#332a22] space-y-2">
+                      <div className="font-bold font-mono text-[#e9edc9] text-xs">1. Pelo Celular ou PC (GitHub Actions sem pasta oculta)</div>
+                      <ol className="text-[11px] text-[#a3b18a] leading-relaxed list-decimal list-inside space-y-1">
+                        <li>Crie um repositório novo em <span className="font-mono text-emerald-300">github.com/new</span>.</li>
+                        <li>Clique em <strong>uploading an existing file</strong> e envie <strong>apenas o arquivo .zip baixado</strong> (não precisa extrair!).</li>
+                        <li>Vá na aba <strong>Actions</strong> → <strong>set up a workflow yourself</strong>, cole o código do botão abaixo e clique em <strong>Commit changes</strong>.</li>
+                        <li>O GitHub extrai o <span className="font-mono">.zip</span>, compila e libera o <span className="font-mono">.jar</span> em <strong>Actions → Artifacts</strong>!</li>
+                      </ol>
+                      {processResult.githubWorkflowYml && (
+                        <button
+                          type="button"
+                          onClick={handleCopyWorkflow}
+                          className="w-full sm:w-auto px-3 py-2 bg-[#283618] hover:bg-[#334420] text-[#d8f3dc] text-xs font-mono font-bold rounded-lg border border-[#558237] flex items-center justify-center space-x-1.5"
+                        >
+                          {copiedWorkflow ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{copiedWorkflow ? 'Workflow Copiado! Cole no GitHub Actions' : 'Copiar Workflow (build.yml) para GitHub'}</span>
+                        </button>
+                      )}
                     </div>
                     <div className="p-3 rounded-lg bg-[#1c1815] border border-[#332a22] space-y-1">
                       <div className="font-bold font-mono text-[#e9edc9] text-xs">2. Com 1 Clique no PC (Windows / Linux)</div>
                       <p className="text-[11px] text-[#a3b18a] leading-relaxed">
-                        Com Java 8 instalado, dê duplo clique em <span className="font-mono text-emerald-300">COMPILAR_MOD.bat</span> (Windows) ou rode <span className="font-mono text-emerald-300">./compilar_mod.sh</span> (Linux/macOS). Ele baixa o Gradle 4.10.3 e gera o <span className="font-mono">.jar</span> em <span className="font-mono">build/libs/</span>.
+                        Com Java 8 instalado, extraia o <span className="font-mono">.zip</span> e dê duplo clique em <span className="font-mono text-emerald-300">COMPILAR_MOD.bat</span> (Windows) ou rode <span className="font-mono text-emerald-300">./compilar_mod.sh</span> (Linux/macOS). Ele baixa o Gradle 4.10.3 e gera o <span className="font-mono">.jar</span> em <span className="font-mono">build/libs/</span>.
                       </p>
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-2 pt-1 text-[10px] font-mono text-[#ccd5ae]">
                     <span className="px-2 py-1 rounded bg-[#283618] border border-[#558237]">build.gradle (ForgeGradle 2.3)</span>
                     <span className="px-2 py-1 rounded bg-[#283618] border border-[#558237]">.github/workflows/build.yml</span>
+                    <span className="px-2 py-1 rounded bg-[#283618] border border-[#558237]">COPIAR_PARA_GITHUB_ACTIONS.yml</span>
                     <span className="px-2 py-1 rounded bg-[#283618] border border-[#558237]">COMPILAR_MOD.bat</span>
                     <span className="px-2 py-1 rounded bg-[#283618] border border-[#558237]">compilar_mod.sh</span>
-                    <span className="px-2 py-1 rounded bg-[#283618] border border-[#558237]">settings.gradle</span>
-                    <span className="px-2 py-1 rounded bg-[#283618] border border-[#558237]">gradle.properties</span>
                     <span className="px-2 py-1 rounded bg-[#283618] border border-[#558237]">mcmod.info + Java 8</span>
                   </div>
                 </div>
